@@ -1,0 +1,102 @@
+package com.zip2github.app.data
+
+import android.net.Uri
+import java.io.File
+
+data class GitHubUser(
+    val login: String,
+    val displayName: String,
+    val htmlUrl: String
+)
+
+data class GitHubRepo(
+    val name: String,
+    val fullName: String,
+    val owner: String,
+    val isPrivate: Boolean,
+    val defaultBranch: String,
+    val description: String,
+    val htmlUrl: String,
+    val updatedAt: String
+)
+
+data class GitHubBranch(
+    val name: String,
+    val sha: String
+)
+
+data class ZipEntryMeta(
+    val originalPath: String,
+    val sizeBytes: Long
+)
+
+data class ZipInspectionResult(
+    val uri: Uri,
+    val displayName: String,
+    val archiveSizeBytes: Long,
+    val entries: List<ZipEntryMeta>,
+    val detectedRootFolder: String?,
+    val skippedCount: Int,
+    val oversizedFiles: List<String>
+) {
+    val totalFiles: Int get() = entries.size
+    val totalUncompressedBytes: Long get() = entries.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+}
+
+data class StagedFile(
+    val repoPath: String,
+    val file: File,
+    val sizeBytes: Long,
+    val gitMode: String
+)
+
+data class StagingExtraction(
+    val stagingDir: File,
+    val files: List<StagedFile>
+) {
+    fun cleanup() {
+        runCatching { stagingDir.deleteRecursively() }
+    }
+}
+
+enum class UploadMode {
+    CREATE_NEW,
+    UPDATE_EXISTING
+}
+
+enum class UpdateStrategy {
+    REPLACE_ALL,
+    MERGE_KEEP_EXISTING
+}
+
+data class UploadConfig(
+    val mode: UploadMode,
+    val owner: String,
+    val repoName: String,
+    val description: String,
+    val isPrivate: Boolean,
+    val branch: String,
+    val commitMessage: String,
+    val updateStrategy: UpdateStrategy,
+    val createRelease: Boolean,
+    val releaseTag: String,
+    val releaseTitle: String
+)
+
+data class UploadProgress(
+    val stage: String,
+    val detail: String,
+    val fraction: Float,
+    val logLine: String? = null
+)
+
+data class UploadResult(
+    val repoFullName: String,
+    val repoUrl: String,
+    val commitSha: String,
+    val commitUrl: String,
+    val branch: String,
+    val uploadedFileCount: Int,
+    val releaseUrl: String? = null,
+    val releaseWarning: String? = null
+)
