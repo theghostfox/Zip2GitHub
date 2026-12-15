@@ -394,21 +394,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             var extraction: StagingExtraction? = null
             try {
-                extraction = ZipProcessor.extractToStaging(
+                val extracted = ZipProcessor.extractToStaging(
                     context = getApplication(),
                     uri = zip.uri,
                     stripRootFolder = state.stripCommonRoot,
                     ignoreGitDir = state.ignoreGitDir,
                     rootFolderToStrip = zip.detectedRootFolder
                 )
+                extraction = extracted
                 _uiState.update {
-                    it.copy(logs = it.logs + "${extraction.files.size} Dateien sicher entpackt.")
+                    it.copy(logs = it.logs + "${extracted.files.size} Dateien sicher entpackt.")
                 }
 
                 val result = apiClient.uploadZipToGitHub(
                     token = token,
                     config = config,
-                    stagedFiles = extraction.files
+                    stagedFiles = extracted.files
                 ) { progress ->
                     _uiState.update { cur ->
                         cur.copy(

@@ -249,8 +249,11 @@ class GitHubApiClient {
                 }
             }
 
-            if (config.updateStrategy == UpdateStrategy.MERGE_KEEP_EXISTING && parentCommitSha != null) {
-                baseTreeSha = getCommitTreeSha(token, owner, repoName, parentCommitSha)
+            if (config.updateStrategy == UpdateStrategy.MERGE_KEEP_EXISTING) {
+                val parentSha = parentCommitSha
+                if (parentSha != null) {
+                    baseTreeSha = getCommitTreeSha(token, owner, repoName, parentSha)
+                }
             }
         }
 
@@ -310,9 +313,10 @@ class GitHubApiClient {
                 }
             )
         }
+        val resolvedBaseTreeSha = baseTreeSha
         val treePayload = JSONObject().apply {
-            if (baseTreeSha != null) {
-                put("base_tree", baseTreeSha)
+            if (resolvedBaseTreeSha != null) {
+                put("base_tree", resolvedBaseTreeSha)
             }
             put("tree", treeArray)
         }
@@ -333,11 +337,12 @@ class GitHubApiClient {
                 logLine = "Erstelle Commit auf Tree ${newTreeSha.take(7)}..."
             )
         )
+        val resolvedParentSha = parentCommitSha
         val commitPayload = JSONObject().apply {
             put("message", config.commitMessage.trim().ifBlank { "Upload via Zip2GitHub" })
             put("tree", newTreeSha)
-            if (parentCommitSha != null) {
-                put("parents", JSONArray().put(parentCommitSha))
+            if (resolvedParentSha != null) {
+                put("parents", JSONArray().put(resolvedParentSha))
             }
         }
         val commitResp = executeJson(
