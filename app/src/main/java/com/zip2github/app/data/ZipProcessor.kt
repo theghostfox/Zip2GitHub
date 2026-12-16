@@ -14,7 +14,6 @@ import kotlin.coroutines.coroutineContext
 
 object ZipProcessor {
 
-    // GitHub erlaubt maximal 100 MB pro Blob via Git Data API (Sicherheitsgrenze 95 MB)
     const val MAX_SINGLE_FILE_BYTES: Long = 95L * 1024L * 1024L
     private const val MAX_TOTAL_FILES: Int = 5000
 
@@ -83,10 +82,6 @@ object ZipProcessor {
         )
     }
 
-    /**
-     * Entpackt alle gültigen Dateien sicher in einen temporären Cache-Ordner,
-     * um RAM zu schonen und parallele Blob-Uploads zu ermöglichen.
-     */
     suspend fun extractToStaging(
         context: Context,
         uri: Uri,

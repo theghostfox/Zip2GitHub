@@ -11,10 +11,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Speichert den GitHub Personal Access Token verschlüsselt (AES-256-GCM)
- * mithilfe des nativen AndroidKeyStore – ohne veraltete Drittanbieter-Bibliotheken.
- */
 class TokenStorage(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

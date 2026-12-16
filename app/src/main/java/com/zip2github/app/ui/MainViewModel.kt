@@ -8,6 +8,11 @@ import com.zip2github.app.data.GitHubApiClient
 import com.zip2github.app.data.GitHubBranch
 import com.zip2github.app.data.GitHubRepo
 import com.zip2github.app.data.GitHubUser
+import com.zip2github.app.data.KeystoreGenerationConfig
+import com.zip2github.app.data.KeystoreGenerator
+import com.zip2github.app.data.KeystoreVaultStorage
+import com.zip2github.app.data.SigningKeystoreRecord
+import com.zip2github.app.data.SigningSecretsUploadResult
 import com.zip2github.app.data.StagingExtraction
 import com.zip2github.app.data.TokenStorage
 import com.zip2github.app.data.UpdateStrategy
@@ -19,14 +24,18 @@ import com.zip2github.app.data.ZipInspectionResult
 import com.zip2github.app.data.ZipPathUtils
 import com.zip2github.app.data.ZipProcessor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Base64
 
 data class MainUiState(
+    // Auth
     val tokenInput: String = "",
     val hasSavedToken: Boolean = false,
     val isVerifyingToken: Boolean = false,
@@ -34,17 +43,20 @@ data class MainUiState(
     val authError: String? = null,
     val tokenCardExpanded: Boolean = true,
 
+    // ZIP
     val isInspectingZip: Boolean = false,
     val zipInspection: ZipInspectionResult? = null,
     val zipError: String? = null,
     val stripCommonRoot: Boolean = true,
     val ignoreGitDir: Boolean = true,
 
+    // Target Repo
     val uploadMode: UploadMode = UploadMode.CREATE_NEW,
     val newRepoName: String = "",
     val newRepoDescription: String = "",
     val newRepoPrivate: Boolean = true,
 
+    // Existing Repo
     val repositories: List<GitHubRepo> = emptyList(),
     val isLoadingRepos: Boolean = false,
     val repoLoadError: String? = null,
@@ -54,22 +66,37 @@ data class MainUiState(
     val isLoadingBranches: Boolean = false,
     val updateStrategy: UpdateStrategy = UpdateStrategy.REPLACE_ALL,
 
+    // Common Upload Options
     val targetBranch: String = "main",
     val commitMessage: String = "",
     val createRelease: Boolean = false,
     val releaseTag: String = "v1.0.0",
     val releaseTitle: String = "",
 
+    // Signing Integration during ZIP Upload
+    val attachSigningSecrets: Boolean = false,
+    val selectedUploadKeystoreId: String? = null,
+
+    // Upload Execution
     val isUploading: Boolean = false,
     val uploadProgress: UploadProgress? = null,
     val logs: List<String> = emptyList(),
     val uploadError: String? = null,
-    val uploadResult: UploadResult? = null
+    val uploadResult: UploadResult? = null,
+
+    // Signing Keystore Vault & Standalone Secrets Push
+    val savedKeystores: List<SigningKeystoreRecord> = emptyList(),
+    val isGeneratingKeystore: Boolean = false,
+    val isPushingSecrets: Boolean = false,
+    val signingStatusMessage: String? = null,
+    val signingErrorMessage: String? = null,
+    val lastSecretsUploadResult: SigningSecretsUploadResult? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val tokenStorage = TokenStorage(application)
+    private val vaultStorage = KeystoreVaultStorage(application)
     private val apiClient = GitHubApiClient()
 
     private val _uiState = MutableStateFlow(MainUiState())
@@ -79,10 +106,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastAutoRepoName: String = ""
 
     init {
+        loadVaultKeystores()
         val savedToken = tokenStorage.getToken()
         if (!savedToken.isNullOrBlank()) {
             _uiState.update { it.copy(tokenInput = savedToken, hasSavedToken = true) }
             verifyAndSaveToken(savedToken, silent = true)
+        }
+    }
+
+    private fun loadVaultKeystores() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { vaultStorage.listAll() }
+            _uiState.update { cur ->
+                val validSelected = cur.selectedUploadKeystoreId
+                    ?.takeIf { id -> loaded.any { it.id == id } }
+                    ?: loaded.firstOrNull()?.id
+                cur.copy(
+                    savedKeystores = loaded,
+                    selectedUploadKeystoreId = validSelected
+                )
+            }
         }
     }
 
@@ -306,6 +349,227 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(releaseTitle = title) }
     }
 
+    fun onAttachSigningSecretsChange(enabled: Boolean) {
+        _uiState.update { cur ->
+            val fallbackId = cur.selectedUploadKeystoreId ?: cur.savedKeystores.firstOrNull()?.id
+            cur.copy(
+                attachSigningSecrets = enabled,
+                selectedUploadKeystoreId = fallbackId
+            )
+        }
+    }
+
+    fun onSelectUploadKeystore(id: String) {
+        _uiState.update { it.copy(selectedUploadKeystoreId = id) }
+    }
+
+    // ---------------------------------------------------------------------
+    // Keystore-Generator, Tresor, Backup-Export & Standalone Secrets Upload
+    // ---------------------------------------------------------------------
+
+    fun clearSigningMessages() {
+        _uiState.update {
+            it.copy(
+                signingStatusMessage = null,
+                signingErrorMessage = null
+            )
+        }
+    }
+
+    fun generateAndSaveKeystore(config: KeystoreGenerationConfig) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isGeneratingKeystore = true,
+                    signingErrorMessage = null,
+                    signingStatusMessage = "Erzeuge ${config.keySizeBits}-Bit RSA-Keystore..."
+                )
+            }
+            try {
+                val created = withContext(Dispatchers.Default) {
+                    KeystoreGenerator.generate(config)
+                }
+                val updatedList = withContext(Dispatchers.IO) {
+                    vaultStorage.save(created)
+                }
+                _uiState.update {
+                    it.copy(
+                        isGeneratingKeystore = false,
+                        savedKeystores = updatedList,
+                        selectedUploadKeystoreId = created.id,
+                        signingStatusMessage = "Keystore '${created.label}' erfolgreich erstellt & verschlüsselt im Tresor gespeichert! Bitte jetzt lokal ein Backup exportieren."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingKeystore = false,
+                        signingStatusMessage = null,
+                        signingErrorMessage = "Keystore konnte nicht erstellt werden: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun importKeystoreFromUri(
+        uri: Uri,
+        label: String,
+        storePassword: String,
+        aliasHint: String,
+        keyPassword: String
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isGeneratingKeystore = true,
+                    signingErrorMessage = null,
+                    signingStatusMessage = "Prüfe & importiere Keystore..."
+                )
+            }
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Keystore-Datei konnte nicht gelesen werden.")
+                }
+                val imported = withContext(Dispatchers.Default) {
+                    KeystoreGenerator.inspectAndImport(
+                        keystoreBytes = bytes,
+                        label = label,
+                        storePassword = storePassword,
+                        aliasHint = aliasHint.takeIf { it.isNotBlank() },
+                        keyPassword = keyPassword.takeIf { it.isNotBlank() }
+                    )
+                }
+                val updatedList = withContext(Dispatchers.IO) {
+                    vaultStorage.save(imported)
+                }
+                _uiState.update {
+                    it.copy(
+                        isGeneratingKeystore = false,
+                        savedKeystores = updatedList,
+                        selectedUploadKeystoreId = imported.id,
+                        signingStatusMessage = "Keystore '${imported.label}' (Alias: ${imported.alias}) erfolgreich importiert!"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isGeneratingKeystore = false,
+                        signingStatusMessage = null,
+                        signingErrorMessage = e.message ?: "Import fehlgeschlagen."
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteKeystore(id: String) {
+        viewModelScope.launch {
+            val updated = withContext(Dispatchers.IO) { vaultStorage.delete(id) }
+            _uiState.update { cur ->
+                val nextSelected = if (cur.selectedUploadKeystoreId == id) {
+                    updated.firstOrNull()?.id
+                } else {
+                    cur.selectedUploadKeystoreId
+                }
+                cur.copy(
+                    savedKeystores = updated,
+                    selectedUploadKeystoreId = nextSelected,
+                    attachSigningSecrets = if (updated.isEmpty()) false else cur.attachSigningSecrets,
+                    signingStatusMessage = "Keystore aus dem App-Tresor entfernt."
+                )
+            }
+        }
+    }
+
+    fun exportKeystoreBackupToUri(keystoreId: String, targetUri: Uri, asZipBundle: Boolean) {
+        val record = _uiState.value.savedKeystores.firstOrNull { it.id == keystoreId } ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    signingErrorMessage = null,
+                    signingStatusMessage = "Exportiere Backup..."
+                )
+            }
+            try {
+                val bytes = withContext(Dispatchers.Default) {
+                    if (asZipBundle) {
+                        KeystoreGenerator.buildBackupZipBytes(record)
+                    } else {
+                        Base64.getDecoder().decode(record.keystoreBase64)
+                    }
+                }
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.openOutputStream(targetUri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: throw IllegalStateException("Ziel-Datei konnte nicht zum Schreiben geöffnet werden.")
+                }
+                val kind = if (asZipBundle) "Backup-ZIP (Keystore + Passwörter + Snippets)" else "Keystore-Datei (.keystore)"
+                _uiState.update {
+                    it.copy(signingStatusMessage = "$kind für '${record.label}' erfolgreich lokal gespeichert!")
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        signingStatusMessage = null,
+                        signingErrorMessage = "Backup-Export fehlgeschlagen: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun pushKeystoreSecretsToRepo(keystoreId: String, repo: GitHubRepo) {
+        val token = tokenStorage.getToken()?.takeIf { it.isNotBlank() } ?: _uiState.value.tokenInput.trim()
+        if (token.isBlank() || _uiState.value.connectedUser == null) {
+            _uiState.update { it.copy(signingErrorMessage = "Bitte verbinde zuerst deinen GitHub-Account im Upload-Tab.") }
+            return
+        }
+        val record = _uiState.value.savedKeystores.firstOrNull { it.id == keystoreId } ?: return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isPushingSecrets = true,
+                    signingErrorMessage = null,
+                    lastSecretsUploadResult = null,
+                    signingStatusMessage = "Verbinde mit ${repo.fullName}..."
+                )
+            }
+            try {
+                val result = apiClient.uploadSigningSecrets(
+                    token = token,
+                    owner = repo.owner,
+                    repo = repo.name,
+                    keystore = record
+                ) { step ->
+                    _uiState.update { it.copy(signingStatusMessage = step) }
+                }
+                _uiState.update {
+                    it.copy(
+                        isPushingSecrets = false,
+                        lastSecretsUploadResult = result,
+                        signingStatusMessage = "Alle 4 Signing-Secrets wurden erfolgreich in ${repo.fullName} eingetragen!"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isPushingSecrets = false,
+                        signingStatusMessage = null,
+                        signingErrorMessage = "Secrets-Upload nach ${repo.fullName} fehlgeschlagen: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // ZIP Upload Execution
+    // ---------------------------------------------------------------------
+
     fun cancelUpload() {
         uploadJob?.cancel()
         uploadJob = null
@@ -366,6 +630,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repoName = parts[1].trim()
         }
 
+        val signingKeystore = if (state.attachSigningSecrets) {
+            state.savedKeystores.firstOrNull { it.id == state.selectedUploadKeystoreId }
+                ?: run {
+                    _uiState.update {
+                        it.copy(uploadError = "Bitte wähle einen Keystore aus oder erstelle zuerst einen im Tab 'Signierung'.")
+                    }
+                    return
+                }
+        } else {
+            null
+        }
+
         val config = UploadConfig(
             mode = state.uploadMode,
             owner = owner,
@@ -377,7 +653,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             updateStrategy = state.updateStrategy,
             createRelease = state.createRelease,
             releaseTag = state.releaseTag.trim(),
-            releaseTitle = state.releaseTitle.trim()
+            releaseTitle = state.releaseTitle.trim(),
+            signingKeystore = signingKeystore
         )
 
         uploadJob?.cancel()

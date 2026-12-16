@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -69,6 +70,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -82,6 +85,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +102,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zip2github.app.data.GitHubRepo
+import com.zip2github.app.data.SigningKeystoreRecord
 import com.zip2github.app.data.UpdateStrategy
 import com.zip2github.app.data.UploadMode
 import com.zip2github.app.data.UploadResult
@@ -109,8 +114,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
 
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = ZIP Upload, 1 = Signierung
     var showTokenHelpDialog by remember { mutableStateOf(false) }
     var showRepoPickerDialog by remember { mutableStateOf(false) }
+    var pendingSecretsPushKeystore by remember { mutableStateOf<SigningKeystoreRecord?>(null) }
     var showFilePreview by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
 
@@ -128,7 +135,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Rounded.FolderZip,
+                            imageVector = if (selectedTab == 0) Icons.Rounded.FolderZip else Icons.Rounded.VerifiedUser,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -143,7 +150,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                                 text = if (state.connectedUser != null) {
                                     "Verbunden als @${state.connectedUser!!.login}"
                                 } else {
-                                    "ZIP direkt als GitHub-Repo veröffentlichen"
+                                    "ZIP & App-Signierung direkt zu GitHub"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (state.connectedUser != null) {
@@ -164,138 +171,184 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                     containerColor = MaterialTheme.colorScheme.surface
                 )
             )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+                    label = { Text("ZIP Upload") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Rounded.VerifiedUser, contentDescription = null) },
+                    label = {
+                        Text(
+                            if (state.savedKeystores.isEmpty()) "Signierung"
+                            else "Signierung (${state.savedKeystores.size})"
+                        )
+                    }
+                )
+            }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            GitHubAuthCard(
-                state = state,
-                onTokenChange = vm::onTokenInputChange,
-                onVerifyClick = { vm.verifyAndSaveToken() },
-                onLogoutClick = vm::logoutToken,
-                onToggleExpand = vm::toggleTokenCardExpanded,
-                onHelpClick = { showTokenHelpDialog = true }
-            )
-
-            ZipSelectionCard(
-                state = state,
-                showFilePreview = showFilePreview,
-                onToggleFilePreview = { showFilePreview = !showFilePreview },
-                onPickZip = {
-                    zipPickerLauncher.launch(
-                        arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
-                    )
-                },
-                onClearZip = vm::clearZipSelection,
-                onStripRootChange = vm::onStripCommonRootChange,
-                onIgnoreGitChange = vm::onIgnoreGitDirChange
-            )
-
-            TargetRepoCard(
-                state = state,
-                onModeChange = vm::onUploadModeChange,
-                onNewRepoNameChange = vm::onNewRepoNameChange,
-                onNewRepoDescChange = vm::onNewRepoDescriptionChange,
-                onNewRepoPrivateChange = vm::onNewRepoPrivateChange,
-                onOpenRepoPicker = {
-                    if (state.repositories.isEmpty()) vm.loadRepositories()
-                    showRepoPickerDialog = true
-                },
-                onRefreshRepos = vm::loadRepositories,
-                onManualRepoChange = vm::onManualRepoFullNameChange,
-                onLoadManualBranches = {
-                    val parts = state.manualRepoFullName.trim().split("/")
-                    if (parts.size == 2) vm.loadBranchesFor(parts[0], parts[1])
-                },
-                onUpdateStrategyChange = vm::onUpdateStrategyChange,
-                onBranchChange = vm::onTargetBranchChange,
-                onCommitMessageChange = vm::onCommitMessageChange,
-                onCreateReleaseChange = vm::onCreateReleaseChange,
-                onReleaseTagChange = vm::onReleaseTagChange,
-                onReleaseTitleChange = vm::onReleaseTitleChange
-            )
-
-            val canStartUpload = !state.isUploading &&
-                state.connectedUser != null &&
-                state.zipInspection != null &&
-                state.zipInspection!!.oversizedFiles.isEmpty()
-
-            if (state.isUploading) {
-                UploadProgressCard(
-                    state = state,
-                    showLogs = showLogs,
-                    onToggleLogs = { showLogs = !showLogs },
-                    onCancel = vm::cancelUpload
-                )
-            } else {
-                Button(
-                    onClick = vm::startUpload,
-                    enabled = canStartUpload,
+            if (selectedTab == 0) {
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.secondary
-                    )
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Icon(Icons.Rounded.CloudUpload, contentDescription = null)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = if (state.uploadMode == UploadMode.CREATE_NEW) {
-                            "Neues Repo erstellen & ZIP hochladen"
-                        } else {
-                            "Bestehendes Repo jetzt updaten"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
+                    GitHubAuthCard(
+                        state = state,
+                        onTokenChange = vm::onTokenInputChange,
+                        onVerifyClick = { vm.verifyAndSaveToken() },
+                        onLogoutClick = vm::logoutToken,
+                        onToggleExpand = vm::toggleTokenCardExpanded,
+                        onHelpClick = { showTokenHelpDialog = true }
                     )
-                }
-            }
 
-            if (state.uploadError != null) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Error,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error
+                    ZipSelectionCard(
+                        state = state,
+                        showFilePreview = showFilePreview,
+                        onToggleFilePreview = { showFilePreview = !showFilePreview },
+                        onPickZip = {
+                            zipPickerLauncher.launch(
+                                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")
+                            )
+                        },
+                        onClearZip = vm::clearZipSelection,
+                        onStripRootChange = vm::onStripCommonRootChange,
+                        onIgnoreGitChange = vm::onIgnoreGitDirChange
+                    )
+
+                    TargetRepoCard(
+                        state = state,
+                        onModeChange = vm::onUploadModeChange,
+                        onNewRepoNameChange = vm::onNewRepoNameChange,
+                        onNewRepoDescChange = vm::onNewRepoDescriptionChange,
+                        onNewRepoPrivateChange = vm::onNewRepoPrivateChange,
+                        onOpenRepoPicker = {
+                            if (state.repositories.isEmpty()) vm.loadRepositories()
+                            showRepoPickerDialog = true
+                        },
+                        onRefreshRepos = vm::loadRepositories,
+                        onManualRepoChange = vm::onManualRepoFullNameChange,
+                        onLoadManualBranches = {
+                            val parts = state.manualRepoFullName.trim().split("/")
+                            if (parts.size == 2) vm.loadBranchesFor(parts[0], parts[1])
+                        },
+                        onUpdateStrategyChange = vm::onUpdateStrategyChange,
+                        onBranchChange = vm::onTargetBranchChange,
+                        onCommitMessageChange = vm::onCommitMessageChange,
+                        onAttachSigningChange = vm::onAttachSigningSecretsChange,
+                        onSelectUploadKeystore = vm::onSelectUploadKeystore,
+                        onOpenSigningTab = { selectedTab = 1 },
+                        onCreateReleaseChange = vm::onCreateReleaseChange,
+                        onReleaseTagChange = vm::onReleaseTagChange,
+                        onReleaseTitleChange = vm::onReleaseTitleChange
+                    )
+
+                    val canStartUpload = !state.isUploading &&
+                        state.connectedUser != null &&
+                        state.zipInspection != null &&
+                        state.zipInspection!!.oversizedFiles.isEmpty()
+
+                    if (state.isUploading) {
+                        UploadProgressCard(
+                            state = state,
+                            showLogs = showLogs,
+                            onToggleLogs = { showLogs = !showLogs },
+                            onCancel = vm::cancelUpload
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = state.uploadError!!,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            style = MaterialTheme.typography.bodyMedium
+                    } else {
+                        Button(
+                            onClick = vm::startUpload,
+                            enabled = canStartUpload,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondary
+                            )
+                        ) {
+                            Icon(Icons.Rounded.CloudUpload, contentDescription = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = if (state.uploadMode == UploadMode.CREATE_NEW) {
+                                    "Neues Repo erstellen & ZIP hochladen"
+                                } else {
+                                    "Bestehendes Repo jetzt updaten"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (state.uploadError != null) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Error,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = state.uploadError!!,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
+
+                    state.uploadResult?.let { result ->
+                        UploadSuccessCard(
+                            result = result,
+                            logs = state.logs,
+                            showLogs = showLogs,
+                            onToggleLogs = { showLogs = !showLogs },
+                            onOpenUrl = { url -> openExternalUrl(context, url) },
+                            onCopyUrl = { url -> copyToClipboard(context, "GitHub URL", url) }
                         )
                     }
-                }
-            }
 
-            state.uploadResult?.let { result ->
-                UploadSuccessCard(
-                    result = result,
-                    logs = state.logs,
-                    showLogs = showLogs,
-                    onToggleLogs = { showLogs = !showLogs },
-                    onOpenUrl = { url -> openExternalUrl(context, url) },
-                    onCopyUrl = { url -> copyToClipboard(context, url) }
+                    Spacer(Modifier.height(24.dp))
+                }
+            } else {
+                SigningTabContent(
+                    state = state,
+                    onGenerateKeystore = vm::generateAndSaveKeystore,
+                    onImportKeystore = vm::importKeystoreFromUri,
+                    onDeleteKeystore = vm::deleteKeystore,
+                    onExportKeystoreBackup = vm::exportKeystoreBackupToUri,
+                    onRequestPushToRepo = { ks ->
+                        if (state.repositories.isEmpty()) vm.loadRepositories()
+                        pendingSecretsPushKeystore = ks
+                    },
+                    onClearMessages = vm::clearSigningMessages,
+                    onCopyText = { label, text -> copyToClipboard(context, label, text) },
+                    onOpenUrl = { url -> openExternalUrl(context, url) }
                 )
             }
-
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -303,13 +356,17 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         TokenHelpDialog(
             onDismiss = { showTokenHelpDialog = false },
             onOpenTokenPage = {
-                openExternalUrl(context, "https://github.com/settings/tokens/new?scopes=repo&description=Zip2GitHub+Android")
+                openExternalUrl(
+                    context,
+                    "https://github.com/settings/tokens/new?scopes=repo,workflow&description=Zip2GitHub+Android"
+                )
             }
         )
     }
 
     if (showRepoPickerDialog) {
         RepoPickerDialog(
+            title = "Repository wählen",
             repos = state.repositories,
             isLoading = state.isLoadingRepos,
             error = state.repoLoadError,
@@ -319,6 +376,21 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 showRepoPickerDialog = false
             },
             onDismiss = { showRepoPickerDialog = false }
+        )
+    }
+
+    pendingSecretsPushKeystore?.let { ks ->
+        RepoPickerDialog(
+            title = "Secrets für '${ks.label}' pushen an:",
+            repos = state.repositories,
+            isLoading = state.isLoadingRepos,
+            error = state.repoLoadError,
+            onRefresh = vm::loadRepositories,
+            onSelect = { repo ->
+                pendingSecretsPushKeystore = null
+                vm.pushKeystoreSecretsToRepo(ks.id, repo)
+            },
+            onDismiss = { pendingSecretsPushKeystore = null }
         )
     }
 }
@@ -743,6 +815,9 @@ private fun TargetRepoCard(
     onUpdateStrategyChange: (UpdateStrategy) -> Unit,
     onBranchChange: (String) -> Unit,
     onCommitMessageChange: (String) -> Unit,
+    onAttachSigningChange: (Boolean) -> Unit,
+    onSelectUploadKeystore: (String) -> Unit,
+    onOpenSigningTab: () -> Unit,
     onCreateReleaseChange: (Boolean) -> Unit,
     onReleaseTagChange: (String) -> Unit,
     onReleaseTitleChange: (String) -> Unit
@@ -926,6 +1001,83 @@ private fun TargetRepoCard(
                 modifier = Modifier.fillMaxWidth()
             )
 
+            HorizontalDivider()
+
+            // Optional: Signing Keystore Secrets direkt beim Upload mitsetzen (VOR Branch-Push!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = Icons.Rounded.VerifiedUser,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "App-Signierung automatisch einbinden",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Setzt alle 4 Keystore-Secrets VOR dem Push für signierte APKs",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Switch(
+                    checked = state.attachSigningSecrets,
+                    onCheckedChange = onAttachSigningChange
+                )
+            }
+
+            AnimatedVisibility(visible = state.attachSigningSecrets) {
+                if (state.savedKeystores.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Noch kein Keystore im Tresor vorhanden.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onOpenSigningTab) {
+                                Text("Jetzt erstellen")
+                            }
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        state.savedKeystores.forEach { ks ->
+                            FilterChip(
+                                selected = state.selectedUploadKeystoreId == ks.id,
+                                onClick = { onSelectUploadKeystore(ks.id) },
+                                label = { Text("${ks.label} (${ks.alias})") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Optional: Direktes GitHub Release
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1086,9 +1238,10 @@ private fun UploadProgressCard(
                     .clip(RoundedCornerShape(4.dp))
             )
 
-            if (!progress?.detail.isNullOrBlank()) {
+            val detailText = progress?.detail
+            if (!detailText.isNullOrBlank()) {
                 Text(
-                    text = progress!!.detail,
+                    text = detailText,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
@@ -1159,6 +1312,31 @@ private fun UploadSuccessCard(
                 fontFamily = FontFamily.Monospace
             )
 
+            if (result.signingSecretsUploaded) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.VerifiedUser,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "4 App-Signing-Secrets erfolgreich in GitHub Actions hinterlegt.",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            if (result.signingSecretsWarning != null) {
+                Text(
+                    text = result.signingSecretsWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
             if (result.releaseWarning != null) {
                 Text(
                     text = result.releaseWarning,
@@ -1213,7 +1391,7 @@ private fun LogBox(logs: List<String>) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            logs.takeLast(20).forEach { line ->
+            logs.takeLast(25).forEach { line ->
                 Text(
                     text = "• $line",
                     style = MaterialTheme.typography.labelSmall,
@@ -1226,6 +1404,7 @@ private fun LogBox(logs: List<String>) {
 
 @Composable
 private fun RepoPickerDialog(
+    title: String,
     repos: List<GitHubRepo>,
     isLoading: Boolean,
     error: String?,
@@ -1250,7 +1429,11 @@ private fun RepoPickerDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Repository wählen")
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f)
+                )
                 IconButton(onClick = onRefresh, enabled = !isLoading) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Aktualisieren")
                 }
@@ -1355,10 +1538,10 @@ private fun TokenHelpDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("So erstellst du in 30 Sekunden deinen Personal Access Token:")
                 Text("1. Tippe unten auf 'GitHub öffnen' und melde dich an.")
-                Text("2. Setze den Haken bei 'repo' (Vollzugriff auf Repositories). Falls du GitHub-Workflows (.github/workflows/) per ZIP hochladen willst, aktiviere zusätzlich 'workflow'.")
-                Text("3. Klicke auf 'Generate token', kopiere den Token (beginnt mit ghp_...) und füge ihn hier ein.")
+                Text("2. Setze die Haken bei 'repo' (Vollzugriff auf Repositories & Actions Secrets) und 'workflow' (für .github/workflows/*.yml Dateien in ZIPs).")
+                Text("3. Klicke auf 'Generate token', kopiere den Token (ghp_...) und füge ihn hier ein.")
                 Text(
-                    text = "Sicherheit: Dein Token wird auf dem Handy mit AES-256-GCM im Android Keystore verschlüsselt gespeichert und ausschließlich an api.github.com gesendet.",
+                    text = "Sicherheit: Dein Token und deine Keystores werden lokal mit AES-256-GCM im Android Keystore verschlüsselt gespeichert. Secrets werden vor dem Upload lokal per Libsodium Sealed Box verschlüsselt.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1387,8 +1570,8 @@ private fun openExternalUrl(context: Context, url: String) {
     }
 }
 
-private fun copyToClipboard(context: Context, text: String) {
+private fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    cm?.setPrimaryClip(ClipData.newPlainText("GitHub URL", text))
-    Toast.makeText(context, "URL in Zwischenablage kopiert", Toast.LENGTH_SHORT).show()
+    cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, "$label kopiert", Toast.LENGTH_SHORT).show()
 }

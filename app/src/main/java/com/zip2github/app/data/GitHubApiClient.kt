@@ -1,6 +1,5 @@
 package com.zip2github.app.data
 
-import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -102,10 +102,80 @@ class GitHubApiClient {
             }
         }
 
-    /**
-     * Lädt alle entpackten Dateien als einen einzigen sauberen Atomic-Commit
-     * über die GitHub Git Data API hoch (erstellt oder aktualisiert das Repo).
-     */
+    suspend fun uploadSigningSecrets(
+        token: String,
+        owner: String,
+        repo: String,
+        keystore: SigningKeystoreRecord,
+        onStep: ((String) -> Unit)? = null
+    ): SigningSecretsUploadResult = withContext(Dispatchers.IO) {
+        onStep?.invoke("Hole GitHub Actions Public Key für $owner/$repo...")
+        val publicKey = getActionsPublicKeyWithRetry(token, owner, repo)
+
+        val secretPairs = listOf(
+            "KEYSTORE_BASE64" to keystore.keystoreBase64,
+            "KEYSTORE_PASSWORD" to keystore.storePassword,
+            "KEY_ALIAS" to keystore.alias,
+            "KEY_PASSWORD" to keystore.keyPassword
+        )
+
+        for ((name, value) in secretPairs) {
+            ensureActive()
+            onStep?.invoke("Verschlüssele & lade Secret '$name' hoch...")
+            val encryptedBase64 = LibsodiumSealedBox.sealToBase64(value, publicKey.keyBase64)
+            val payload = JSONObject().apply {
+                put("encrypted_value", encryptedBase64)
+                put("key_id", publicKey.keyId)
+            }
+            executeJson(
+                method = "PUT",
+                url = "$BASE_URL/repos/$owner/$repo/actions/secrets/$name",
+                token = token,
+                body = payload.toString()
+            )
+        }
+
+        val repoUrl = "https://github.com/$owner/$repo"
+        SigningSecretsUploadResult(
+            repoFullName = "$owner/$repo",
+            repoUrl = repoUrl,
+            secretsUrl = "$repoUrl/settings/secrets/actions",
+            keystoreLabel = keystore.label,
+            uploadedSecretNames = secretPairs.map { it.first }
+        )
+    }
+
+    private suspend fun getActionsPublicKeyWithRetry(
+        token: String,
+        owner: String,
+        repo: String,
+        maxAttempts: Int = 5
+    ): GitHubActionsPublicKey {
+        var lastErr: Exception? = null
+        repeat(maxAttempts) { attempt ->
+            try {
+                val resp = executeJson(
+                    method = "GET",
+                    url = "$BASE_URL/repos/$owner/$repo/actions/secrets/public-key",
+                    token = token
+                )
+                val obj = JSONObject(resp.body)
+                return GitHubActionsPublicKey(
+                    keyId = obj.getString("key_id"),
+                    keyBase64 = obj.getString("key")
+                )
+            } catch (e: GitHubApiException) {
+                lastErr = e
+                if (e.statusCode == 404 && attempt < maxAttempts - 1) {
+                    delay(800L * (attempt + 1))
+                } else {
+                    throw e
+                }
+            }
+        }
+        throw lastErr ?: GitHubApiException(404, "GitHub Actions Public Key konnte nicht abgerufen werden.")
+    }
+
     suspend fun uploadZipToGitHub(
         token: String,
         config: UploadConfig,
@@ -122,8 +192,9 @@ class GitHubApiClient {
         var parentCommitSha: String? = null
         var baseTreeSha: String? = null
         var targetBranchExists = false
+        var signingUploaded = false
+        var signingWarning: String? = null
 
-        // SCHRITT 1: Repository anlegen oder abrufen
         if (config.mode == UploadMode.CREATE_NEW) {
             onProgress(
                 UploadProgress(
@@ -213,12 +284,17 @@ class GitHubApiClient {
                         )
                     )
                 } else {
-                    // Komplett leeres Repository (0 Commits) -> per Contents-API initialisieren
+                    config.signingKeystore?.let { ks ->
+                        val (ok, warn) = tryUploadSigningSecretsDuringFlow(token, owner, repoName, ks, onProgress)
+                        signingUploaded = ok
+                        signingWarning = warn
+                    }
+
                     onProgress(
                         UploadProgress(
                             stage = "Leeres Repository wird initialisiert...",
                             detail = stagedFiles.first().repoPath,
-                            fraction = 0.10f,
+                            fraction = 0.11f,
                             logLine = "Repository ist komplett leer – initialisiere Branch '$targetBranch' mit erster Datei..."
                         )
                     )
@@ -241,7 +317,9 @@ class GitHubApiClient {
                             branch = targetBranch,
                             uploadedFileCount = 1,
                             releaseUrl = relUrl,
-                            releaseWarning = relWarn
+                            releaseWarning = relWarn,
+                            signingSecretsUploaded = signingUploaded,
+                            signingSecretsWarning = signingWarning
                         )
                     }
                     parentCommitSha = firstSha
@@ -257,7 +335,6 @@ class GitHubApiClient {
             }
         }
 
-        // SCHRITT 2: Alle Dateien als Git-Blobs hochladen (4-fach parallel mit Rate-Limit-Schutz)
         val total = stagedFiles.size
         val completed = AtomicInteger(0)
         val semaphore = Semaphore(4)
@@ -278,7 +355,7 @@ class GitHubApiClient {
                         ensureActive()
                         val blobSha = createBlob(token, owner, repoName, staged)
                         val done = completed.incrementAndGet()
-                        val fraction = 0.12f + (done.toFloat() / total.toFloat()) * 0.68f
+                        val fraction = 0.12f + (done.toFloat() / total.toFloat()) * 0.66f
                         onProgress(
                             UploadProgress(
                                 stage = "Lade Dateien hoch ($done / $total)...",
@@ -296,12 +373,10 @@ class GitHubApiClient {
             UploadProgress(
                 stage = "Erstelle Git-Tree...",
                 detail = "$total Dateien verknüpfen",
-                fraction = 0.84f,
+                fraction = 0.81f,
                 logLine = "Alle $total Dateien hochgeladen. Erstelle Git-Tree..."
             )
         )
-
-        // SCHRITT 3: Git Tree erstellen
         val treeArray = JSONArray()
         for ((staged, blobSha) in uploadedEntries) {
             treeArray.put(
@@ -328,12 +403,11 @@ class GitHubApiClient {
         )
         val newTreeSha = JSONObject(treeResp.body).getString("sha")
 
-        // SCHRITT 4: Commit erstellen
         onProgress(
             UploadProgress(
                 stage = "Erstelle Commit...",
                 detail = config.commitMessage.take(60),
-                fraction = 0.90f,
+                fraction = 0.86f,
                 logLine = "Erstelle Commit auf Tree ${newTreeSha.take(7)}..."
             )
         )
@@ -353,12 +427,24 @@ class GitHubApiClient {
         )
         val newCommitSha = JSONObject(commitResp.body).getString("sha")
 
-        // SCHRITT 5: Branch-Referenz aktualisieren oder neu anlegen
+        // Signing Secrets VOR Branch-Update hochladen, damit getriggerte Workflows sie direkt haben
+        if (!signingUploaded && config.signingKeystore != null) {
+            val (ok, warn) = tryUploadSigningSecretsDuringFlow(
+                token = token,
+                owner = owner,
+                repo = repoName,
+                keystore = config.signingKeystore,
+                onProgress = onProgress
+            )
+            signingUploaded = ok
+            signingWarning = warn
+        }
+
         onProgress(
             UploadProgress(
                 stage = "Aktualisiere Branch '$targetBranch'...",
                 detail = "Commit ${newCommitSha.take(7)}",
-                fraction = 0.95f,
+                fraction = 0.94f,
                 logLine = "Setze Branch '$targetBranch' auf Commit ${newCommitSha.take(7)}..."
             )
         )
@@ -386,7 +472,6 @@ class GitHubApiClient {
             )
         }
 
-        // SCHRITT 6 (Optional): GitHub Release anlegen
         val (releaseUrl, releaseWarning) = maybeCreateRelease(
             token = token,
             owner = owner,
@@ -413,8 +498,51 @@ class GitHubApiClient {
             branch = targetBranch,
             uploadedFileCount = total,
             releaseUrl = releaseUrl,
-            releaseWarning = releaseWarning
+            releaseWarning = releaseWarning,
+            signingSecretsUploaded = signingUploaded,
+            signingSecretsWarning = signingWarning
         )
+    }
+
+    private suspend fun tryUploadSigningSecretsDuringFlow(
+        token: String,
+        owner: String,
+        repo: String,
+        keystore: SigningKeystoreRecord,
+        onProgress: (UploadProgress) -> Unit
+    ): Pair<Boolean, String?> {
+        return try {
+            uploadSigningSecrets(token, owner, repo, keystore) { stepText ->
+                onProgress(
+                    UploadProgress(
+                        stage = "Setze App-Signierung (Secrets)...",
+                        detail = stepText,
+                        fraction = 0.90f,
+                        logLine = stepText
+                    )
+                )
+            }
+            onProgress(
+                UploadProgress(
+                    stage = "Signing Secrets gesetzt",
+                    detail = "Keystore '${keystore.label}' eingebunden",
+                    fraction = 0.92f,
+                    logLine = "Alle 4 Signing-Secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) gespeichert."
+                )
+            )
+            true to null
+        } catch (e: Exception) {
+            val warn = "Signing-Secrets konnten nicht hochgeladen werden: ${e.message}"
+            onProgress(
+                UploadProgress(
+                    stage = "Hinweis zu Signing-Secrets",
+                    detail = keystore.label,
+                    fraction = 0.92f,
+                    logLine = warn
+                )
+            )
+            false to warn
+        }
     }
 
     private suspend fun maybeCreateRelease(
@@ -432,7 +560,7 @@ class GitHubApiClient {
             UploadProgress(
                 stage = "Erstelle GitHub Release '$tag'...",
                 detail = title,
-                fraction = 0.98f,
+                fraction = 0.97f,
                 logLine = "Erstelle Release '$title' (Tag: $tag)..."
             )
         )
@@ -483,7 +611,7 @@ class GitHubApiClient {
         staged: StagedFile
     ): String {
         val rawBytes = staged.file.readBytes()
-        val encoded = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+        val encoded = Base64.getEncoder().encodeToString(rawBytes)
         val payload = JSONObject().apply {
             put("content", encoded)
             put("encoding", "base64")
@@ -508,7 +636,7 @@ class GitHubApiClient {
         val encodedPath = file.repoPath.split("/").joinToString("/") { segment ->
             URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
         }
-        val contentBase64 = Base64.encodeToString(file.file.readBytes(), Base64.NO_WRAP)
+        val contentBase64 = Base64.getEncoder().encodeToString(file.file.readBytes())
         val payload = JSONObject().apply {
             put("message", commitMessage.trim().ifBlank { "Initial commit via Zip2GitHub" })
             put("content", contentBase64)
@@ -586,7 +714,7 @@ class GitHubApiClient {
                 .header("Authorization", "Bearer $token")
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "Zip2GitHub-Android/1.0")
+                .header("User-Agent", "Zip2GitHub-Android/1.1")
 
             val reqBody = body?.toRequestBody(jsonMediaType)
             when (method) {
@@ -657,8 +785,8 @@ class GitHubApiClient {
 
         return when (code) {
             401 -> "Authentifizierung fehlgeschlagen (401): Token ungültig oder abgelaufen."
-            403 -> "Zugriff verweigert (403): Prüfe die Token-Berechtigungen ('repo' bzw. Contents & Administration Read/Write). ${apiMessage.ifBlank { "" }}".trim()
-            404 -> "Nicht gefunden (404): Repository oder Branch existiert nicht oder kein Zugriff. ${apiMessage.ifBlank { "" }}".trim()
+            403 -> "Zugriff verweigert (403): Prüfe die Token-Berechtigungen ('repo' bzw. Contents, Secrets & Administration Read/Write). ${apiMessage.ifBlank { "" }}".trim()
+            404 -> "Nicht gefunden (404): Repository, Branch oder Actions-Endpoint nicht verfügbar. ${apiMessage.ifBlank { "" }}".trim()
             409 -> "Konflikt (409): ${apiMessage.ifBlank { "Repository-Zustand erlaubt diese Aktion nicht." }}"
             422 -> "Ungültige Anfrage (422): ${apiMessage.ifBlank { "Name existiert möglicherweise schon oder Eingabe ist ungültig." }}"
             else -> "GitHub API Fehler ($code): ${apiMessage.ifBlank { rawBody.take(180) }}"

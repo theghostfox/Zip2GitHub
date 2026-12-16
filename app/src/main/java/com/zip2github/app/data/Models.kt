@@ -25,6 +25,46 @@ data class GitHubBranch(
     val sha: String
 )
 
+data class GitHubActionsPublicKey(
+    val keyId: String,
+    val keyBase64: String
+)
+
+data class SigningKeystoreRecord(
+    val id: String,
+    val label: String,
+    val alias: String,
+    val storePassword: String,
+    val keyPassword: String,
+    val keystoreBase64: String,
+    val sha256Fingerprint: String,
+    val sha1Fingerprint: String,
+    val subjectDn: String,
+    val keyAlgorithm: String,
+    val createdAtEpochMs: Long,
+    val validUntilEpochMs: Long
+)
+
+data class KeystoreGenerationConfig(
+    val label: String,
+    val alias: String,
+    val password: String,
+    val commonName: String,
+    val organization: String = "",
+    val organizationalUnit: String = "",
+    val countryCode: String = "DE",
+    val validityYears: Int = 30,
+    val keySizeBits: Int = 4096
+)
+
+data class SigningSecretsUploadResult(
+    val repoFullName: String,
+    val repoUrl: String,
+    val secretsUrl: String,
+    val keystoreLabel: String,
+    val uploadedSecretNames: List<String>
+)
+
 data class ZipEntryMeta(
     val originalPath: String,
     val sizeBytes: Long
@@ -80,7 +120,8 @@ data class UploadConfig(
     val updateStrategy: UpdateStrategy,
     val createRelease: Boolean,
     val releaseTag: String,
-    val releaseTitle: String
+    val releaseTitle: String,
+    val signingKeystore: SigningKeystoreRecord? = null
 )
 
 data class UploadProgress(
@@ -98,5 +139,7 @@ data class UploadResult(
     val branch: String,
     val uploadedFileCount: Int,
     val releaseUrl: String? = null,
-    val releaseWarning: String? = null
+    val releaseWarning: String? = null,
+    val signingSecretsUploaded: Boolean = false,
+    val signingSecretsWarning: String? = null
 )

@@ -1,46 +1,36 @@
-# Zip2GitHub (Android App)
+# Zip2GitHub v1.1.0 (Android App)
 
-Mit **Zip2GitHub** lädst du eine beliebige `.zip`-Datei direkt vom Android-Smartphone aus hoch und erstellst automatisch ein **neues GitHub-Repository** oder **aktualisierst ein bestehendes Repository** in einem einzigen sauberen Atomic-Commit.
+Mit **Zip2GitHub** lädst du beliebige `.zip`-Dateien direkt vom Android-Smartphone als neues oder aktualisiertes GitHub-Repository hoch **und** erstellst, verwaltest, sicherst und bindest eigene **Android-Release-Keystores** direkt in GitHub Actions Secrets ein – komplett ohne PC.
 
 ## Features
 
-- **Neues Repository erstellen**: Name (automatisch aus dem ZIP vorgeschlagen), Beschreibung, Privat/Öffentlich, Ziel-Branch.
-- **Bestehendes Repository updaten**: Eigene Repositories durchsuchen & auswählen, Branch-Auswahl, zwei Update-Strategien:
-  - *Vollständig ersetzen (Mirror)* – entfernt veraltete Dateien sauber.
-  - *Zusammenführen (Merge)* – behält bestehende Dateien und ergänzt/überschreibt ZIP-Inhalte.
-- **Ein einziger sauberer Commit**: Nutzt die GitHub Git Data API (Blobs → Tree → Commit → Ref) statt hunderter Einzel-Commits.
-- **Smart ZIP-Handling**:
-  - Erkennt und entfernt optional einen gemeinsamen Oberordner (z.B. `mein-projekt/`).
-  - Filtert `__MACOSX/`, `.DS_Store`, `Thumbs.db` und optional `.git/`.
-  - Setzt automatisch ausführbare Rechte (`100755`) für `gradlew` und `*.sh`.
-  - Schützt vor Zip-Slip (Path Traversal) und schont RAM per Staging-Cache.
-- **Optionales GitHub Release**: Erstellt auf Wunsch direkt ein Tag + GitHub Release.
-- **Sicherheit**: Der GitHub Personal Access Token (PAT) wird lokal per **AES-256-GCM im Android Keystore** verschlüsselt gespeichert.
-- **Automatisierter APK-Bau**: Enthält einen fertigen GitHub Actions Workflow (`.github/workflows/android-build.yml`), der automatisch Tests ausführt, direkt installierbare APKs baut und bei Git-Tags (`v*`) ein GitHub Release veröffentlicht.
+### 1. ZIP → GitHub Upload
+- **Neues Repository erstellen** oder **bestehendes Repository updaten** (Mirror oder Merge) in einem einzigen sauberen Atomic-Commit über die GitHub Git Data API.
+- **Smart ZIP-Handling**: Entfernt optional einen gemeinsamen Oberordner, ignoriert `__MACOSX/`, `.DS_Store`, `.git/`, setzt automatisch ausführbare Rechte (`100755`) für `gradlew`/`*.sh` und schützt gegen Zip-Slip.
+- **Direktes GitHub Release**: Erstellt optional direkt ein Tag + Release.
+- **App-Signierung beim Upload einbinden**: Lädt optional alle 4 Keystore-Secrets **vor** dem Branch-Push hoch, sodass ein automatisch getriggerter APK-Build-Workflow sofort signiert baut.
 
-## GitHub Token Hinweis
+### 2. App-Signierung & Keystore-Tresor (Neu in v1.1.0)
+- **On-Device Keystore-Generator**: Erzeugt standardkonforme **PKCS#12** Android-Release-Keystores (RSA-4096 oder RSA-2048, SHA256withRSA, 1–100 Jahre Gültigkeit) mit kryptografisch sicheren Passwörtern.
+- **Import bestehender Keystores**: Bestehende `.keystore`/`.p12`-Dateien prüfen, SHA-256-Fingerprint auslesen und verschlüsselt im Tresor ablegen.
+- **Verschlüsselter Tresor**: Alle gespeicherten Keystores und dein GitHub Token werden lokal per **AES-256-GCM im Android Keystore** verschlüsselt.
+- **Lokaler Backup-Export**: Exportiert ein fertiges **Backup-ZIP** (`.keystore`, `ZUGANGSDATEN.txt`, `build.gradle.kts`- und GitHub-Actions-Snippets) oder die reine `.keystore`-Datei aufs Gerät.
+- **1-Tap GitHub Actions Secrets Upload**: Verschlüsselt lokal mit **Libsodium Sealed Box** (`X25519` + `BLAKE2b-192` + `XSalsa20-Poly1305`) und setzt `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` und `KEY_PASSWORD` direkt im gewünschten GitHub-Repo.
 
-Für die App benötigst du einen GitHub Personal Access Token (Classic):
-- Scope **`repo`** (für private & öffentliche Repositories).
-- Optional Scope **`workflow`**, falls deine ZIP-Dateien `.github/workflows/*.yml`-Dateien enthalten.
+## GitHub Token Scopes
+- **`repo`**: Für private & öffentliche Repositories sowie GitHub Actions Secrets.
+- **`workflow`**: Falls deine hochgeladenen ZIPs `.github/workflows/*.yml`-Dateien enthalten.
 
-## Schnellstart: Auf GitHub veröffentlichen & APK bauen lassen
+## Auf GitHub veröffentlichen & APK Release bauen
 
 ```bash
-# 1. ZIP entpacken und in den Ordner wechseln
+unzip Zip2GitHub-v1.1.0-Android-App.zip
 cd Zip2GitHub
 
-# 2. Git initialisieren & ersten Commit erstellen
-git init -b main
 git add .
-git commit -m "Initial commit: Zip2GitHub Android App"
+git commit -m "Release v1.1.0: Keystore-Generator, Tresor, Backup-Export & GitHub Secrets Upload"
+git push origin main
 
-# 3. Repo auf GitHub erstellen & pushen (mit GitHub CLI 'gh')
-gh repo create Zip2GitHub --public --source=. --remote=origin --push
-
-# 4. Release-Tag setzen -> GitHub Actions baut die APK & erstellt automatisch das Release!
-git tag -a v1.0.0 -m "Release v1.0.0"
-git push origin v1.0.0
+git tag -a v1.1.0 -m "Release v1.1.0"
+git push origin v1.1.0
 ```
-
-Nach ca. 2 Minuten findest du die fertige, direkt installierbare `.apk`-Datei unter **Releases → v1.0.0 → Assets** (und bei jedem Push unter **Actions → Artifacts**).

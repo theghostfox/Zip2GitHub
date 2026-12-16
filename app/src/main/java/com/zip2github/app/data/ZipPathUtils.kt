@@ -8,9 +8,6 @@ object ZipPathUtils {
     private val ignoredFileNames = setOf(".DS_Store", "Thumbs.db", "desktop.ini")
     private val executableBaseNames = setOf("gradlew", "mvnw")
 
-    /**
-     * Erzeugt aus einem Dateinamen (z.B. "Mein Projekt v1.zip") einen gültigen GitHub-Repo-Namen.
-     */
     fun sanitizeRepoName(rawName: String): String {
         val withoutExt = rawName
             .trim()
@@ -22,6 +19,17 @@ object ZipPathUtils {
             .replace(Regex("-{2,}"), "-")
             .trim('-', '.', '_')
         return replaced.take(100).ifBlank { "mein-projekt" }
+    }
+
+    fun sanitizeFileSlug(rawName: String): String {
+        return rawName
+            .trim()
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9._-]+"), "-")
+            .replace(Regex("-{2,}"), "-")
+            .trim('-', '.', '_')
+            .take(60)
+            .ifBlank { "release-key" }
     }
 
     fun isValidRepoName(name: String): Boolean {
@@ -42,10 +50,6 @@ object ZipPathUtils {
         return true
     }
 
-    /**
-     * Normalisiert ZIP-Pfade und blockiert Path-Traversal (Zip-Slip).
-     * Gibt null zurück, wenn der Pfad unsicher oder leer ist.
-     */
     fun normalizeZipEntryPath(rawPath: String): String? {
         if (rawPath.contains('\u0000')) return null
         val unified = rawPath.replace('\\', '/').trimStart('/')
@@ -64,9 +68,6 @@ object ZipPathUtils {
         return cleanSegments.joinToString("/")
     }
 
-    /**
-     * Filtert typische System-Mülldateien (macOS/Windows) und optional .git-Metadaten.
-     */
     fun shouldIgnorePath(normalizedPath: String, ignoreGitDir: Boolean): Boolean {
         val segments = normalizedPath.split('/')
         if (segments.any { it == "__MACOSX" }) return true
@@ -77,10 +78,6 @@ object ZipPathUtils {
         return false
     }
 
-    /**
-     * Erkennt, ob alle Pfade unter genau einem gemeinsamen Oberordner liegen
-     * (z.B. "projekt-main/README.md", "projekt-main/src/App.kt").
-     */
     fun detectCommonRootFolder(paths: List<String>): String? {
         if (paths.isEmpty()) return null
         var commonRoot: String? = null
@@ -109,10 +106,6 @@ object ZipPathUtils {
         }
     }
 
-    /**
-     * Setzt Git-Dateirechte 100755 für ausführbare Skripte (z.B. gradlew, *.sh),
-     * damit GitHub Actions Workflows ohne chmod-Fehler durchlaufen.
-     */
     fun detectGitFileMode(path: String): String {
         val fileName = path.substringAfterLast('/')
         return if (fileName in executableBaseNames || fileName.endsWith(".sh", ignoreCase = true)) {
