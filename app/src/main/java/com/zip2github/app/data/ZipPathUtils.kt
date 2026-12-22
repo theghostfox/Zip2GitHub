@@ -8,6 +8,12 @@ object ZipPathUtils {
     private val ignoredFileNames = setOf(".DS_Store", "Thumbs.db", "desktop.ini")
     private val executableBaseNames = setOf("gradlew", "mvnw")
 
+    private val sensitiveFileNames = setOf(
+        ".env", ".netrc", ".git-credentials", "local.properties", "keystore.properties", "key.properties",
+        "signing.properties", "credentials.json", "zugangsdaten.txt", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"
+    )
+    private val sensitiveExtensions = listOf(".jks", ".keystore", ".p12", ".pfx", ".pem", ".key")
+
     fun sanitizeRepoName(rawName: String): String {
         val withoutExt = rawName
             .trim()
@@ -37,17 +43,24 @@ object ZipPathUtils {
         return repoNameRegex.matches(name)
     }
 
+    /** Entspricht den Regeln von `git check-ref-format --branch`. */
     fun isValidBranchName(branch: String): Boolean {
-        val trimmed = branch.trim()
-        if (trimmed.isBlank()) return false
-        if (trimmed.startsWith("/") || trimmed.endsWith("/") || trimmed.endsWith(".lock")) return false
-        if (trimmed.contains("..") || trimmed.contains(" ") || trimmed.contains("~") ||
-            trimmed.contains("^") || trimmed.contains(":") || trimmed.contains("?") ||
-            trimmed.contains("*") || trimmed.contains("[") || trimmed.contains("\\")
-        ) {
-            return false
+        val name = branch.trim()
+        if (name.isEmpty() || name == "@" || name.startsWith("-") || name.endsWith(".")) return false
+        if (name.contains("..") || name.contains("@{")) return false
+        if (name.any { it.code <= 0x20 || it.code == 0x7F || it in "~^:?*[\\" }) return false
+        return name.split('/').none { it.isEmpty() || it.startsWith(".") || it.endsWith(".lock") }
+    }
+
+    /** Dateien, die typischerweise Passwörter oder private Schlüssel enthalten. */
+    fun isSensitivePath(path: String): Boolean {
+        val name = path.substringAfterLast('/').lowercase(Locale.US)
+        if (name == "debug.keystore") return false // öffentliches Standard-Passwort, oft absichtlich dabei
+        if (name in sensitiveFileNames) return true
+        if (name.startsWith(".env.")) {
+            return listOf("example", "sample", "template", "dist").none { name.endsWith(it) }
         }
-        return true
+        return sensitiveExtensions.any { name.endsWith(it) }
     }
 
     fun normalizeZipEntryPath(rawPath: String): String? {

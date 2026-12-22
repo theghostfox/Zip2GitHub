@@ -1,10 +1,13 @@
 package com.zip2github.app.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -88,6 +91,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,6 +104,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.zip2github.app.data.GitHubRepo
 import com.zip2github.app.data.SigningKeystoreRecord
@@ -114,7 +119,9 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = ZIP Upload, 1 = Signierung
+    val deviceAuth = rememberDeviceAuth()
+
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = ZIP Upload, 1 = Signierung
     var showTokenHelpDialog by remember { mutableStateOf(false) }
     var showRepoPickerDialog by remember { mutableStateOf(false) }
     var pendingSecretsPushKeystore by remember { mutableStateOf<SigningKeystoreRecord?>(null) }
@@ -126,6 +133,25 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     ) { uri: Uri? ->
         if (uri != null) {
             vm.onZipSelected(uri)
+        }
+    }
+
+    // Ablehnen ist in Ordnung: Der Upload läuft dann ohne sichtbare Benachrichtigung.
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    val startUpload = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (state.attachSigningSecrets) {
+            deviceAuth("Keystore für Upload freigeben") { vm.startUpload() }
+        } else {
+            vm.startUpload()
         }
     }
 
@@ -258,6 +284,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                     )
 
                     val canStartUpload = !state.isUploading &&
+                        !state.isCheckingUpload &&
                         state.connectedUser != null &&
                         state.zipInspection != null &&
                         state.zipInspection!!.oversizedFiles.isEmpty()
@@ -271,7 +298,7 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                         )
                     } else {
                         Button(
-                            onClick = vm::startUpload,
+                            onClick = { startUpload() },
                             enabled = canStartUpload,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -284,7 +311,9 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                             Icon(Icons.Rounded.CloudUpload, contentDescription = null)
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = if (state.uploadMode == UploadMode.CREATE_NEW) {
+                                text = if (state.isCheckingUpload) {
+                                    "Prüfe Ziel-Repository..."
+                                } else if (state.uploadMode == UploadMode.CREATE_NEW) {
                                     "Neues Repo erstellen & ZIP hochladen"
                                 } else {
                                     "Bestehendes Repo jetzt updaten"
@@ -334,8 +363,12 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                     Spacer(Modifier.height(24.dp))
                 }
             } else {
+                SecureScreen()
                 SigningTabContent(
                     state = state,
+                    deviceAuth = deviceAuth,
+                    onRetryVault = vm::retryVault,
+                    onStartNewVault = vm::startNewVault,
                     onGenerateKeystore = vm::generateAndSaveKeystore,
                     onImportKeystore = vm::importKeystoreFromUri,
                     onDeleteKeystore = vm::deleteKeystore,
@@ -388,9 +421,25 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
             onRefresh = vm::loadRepositories,
             onSelect = { repo ->
                 pendingSecretsPushKeystore = null
-                vm.pushKeystoreSecretsToRepo(ks.id, repo)
+                vm.requestSecretsPush(ks.id, repo)
             },
             onDismiss = { pendingSecretsPushKeystore = null }
+        )
+    }
+
+    state.uploadPreflight?.let { preflight ->
+        UploadPreflightDialog(
+            preflight = preflight,
+            onConfirm = vm::confirmUpload,
+            onDismiss = vm::dismissUploadPreflight
+        )
+    }
+
+    state.secretsOverwriteRequest?.let { request ->
+        SecretsOverwriteDialog(
+            request = request,
+            onConfirm = vm::confirmSecretsOverwrite,
+            onDismiss = vm::dismissSecretsOverwrite
         )
     }
 }
@@ -472,7 +521,9 @@ private fun GitHubAuthCard(
                         value = state.tokenInput,
                         onValueChange = onTokenChange,
                         label = { Text("GitHub Personal Access Token (PAT)") },
-                        placeholder = { Text("ghp_... oder github_pat_...") },
+                        placeholder = {
+                            Text(if (state.hasSavedToken) "Gespeichert – leer lassen oder ersetzen" else "ghp_... oder github_pat_...")
+                        },
                         singleLine = true,
                         visualTransformation = if (showTokenText) {
                             VisualTransformation.None
@@ -507,7 +558,7 @@ private fun GitHubAuthCard(
                     ) {
                         Button(
                             onClick = onVerifyClick,
-                            enabled = !state.isVerifyingToken && state.tokenInput.isNotBlank(),
+                            enabled = !state.isVerifyingToken && (state.tokenInput.isNotBlank() || state.hasSavedToken),
                             modifier = Modifier.weight(1f)
                         ) {
                             if (state.isVerifyingToken) {
@@ -1257,8 +1308,8 @@ private fun UploadProgressCard(
                 TextButton(onClick = onToggleLogs) {
                     Text(if (showLogs) "Log ausblenden" else "Live-Log (${state.logs.size})")
                 }
-                OutlinedButton(onClick = onCancel) {
-                    Text("Abbrechen")
+                OutlinedButton(onClick = onCancel, enabled = !state.isCancellingUpload) {
+                    Text(if (state.isCancellingUpload) "Wird abgebrochen..." else "Abbrechen")
                 }
             }
 
@@ -1295,7 +1346,11 @@ private fun UploadSuccessCard(
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text(
-                        text = "Erfolgreich auf GitHub veröffentlicht!",
+                        text = if (result.noChanges) {
+                            "Bereits aktuell – kein neuer Commit nötig"
+                        } else {
+                            "Erfolgreich auf GitHub veröffentlicht!"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )

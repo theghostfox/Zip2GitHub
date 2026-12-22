@@ -49,4 +49,26 @@ class ZipPathUtilsTest {
         assertEquals("100755", ZipPathUtils.detectGitFileMode("scripts/release.sh"))
         assertEquals("100644", ZipPathUtils.detectGitFileMode("README.md"))
     }
+
+    @Test
+    fun isValidBranchName_followsGitRules() {
+        for (ok in listOf("main", "feature/x", "feature#1", "v1.0", "größe")) {
+            assertTrue(ok, ZipPathUtils.isValidBranchName(ok))
+        }
+        val invalid = listOf(
+            "", "@", "-x", "a..b", "a b", "a~b", "a^b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a@{b", "/a", "a/",
+            "a//b", ".a", "a/.b", "a.lock", "a.lock/b", "a.", "a\tb"
+        )
+        for (bad in invalid) assertFalse(bad, ZipPathUtils.isValidBranchName(bad))
+    }
+
+    @Test
+    fun isSensitivePath_flagsSecretsButNotTemplates() {
+        for (path in listOf(".env", "app/.env.production", "key/Release.JKS", "a.keystore", "local.properties", "ZUGANGSDATEN.txt", "id_rsa", "server.pem")) {
+            assertTrue(path, ZipPathUtils.isSensitivePath(path))
+        }
+        for (path in listOf(".env.example", "app/debug.keystore", "README.md", "Keystore.kt", "monkey.txt", "gradle.properties")) {
+            assertFalse(path, ZipPathUtils.isSensitivePath(path))
+        }
+    }
 }

@@ -83,6 +83,13 @@ data class ZipInspectionResult(
     val totalUncompressedBytes: Long get() = entries.sumOf { it.sizeBytes.coerceAtLeast(0L) }
 }
 
+/** Dateien, die ein vollständiges Ersetzen aus dem Ziel-Branch entfernen würde. */
+data class DeletionPreview(
+    val paths: List<String>,
+    /** true, wenn das Repo zu groß für eine vollständige Liste ist. */
+    val isIncomplete: Boolean
+)
+
 data class StagedFile(
     val repoPath: String,
     val file: File,
@@ -128,7 +135,11 @@ data class UploadProgress(
     val stage: String,
     val detail: String,
     val fraction: Float,
-    val logLine: String? = null
+    val logLine: String? = null,
+    /** Gesetzt, sobald ein neues Repository auf GitHub existiert. */
+    val createdRepoFullName: String? = null,
+    /** Gesetzt, sobald ein Commit im Ziel-Branch sichtbar ist. */
+    val publishedCommitSha: String? = null
 )
 
 data class UploadResult(
@@ -141,5 +152,6 @@ data class UploadResult(
     val releaseUrl: String? = null,
     val releaseWarning: String? = null,
     val signingSecretsUploaded: Boolean = false,
-    val signingSecretsWarning: String? = null
+    val signingSecretsWarning: String? = null,
+    val noChanges: Boolean = false
 )

@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +84,9 @@ import java.util.Locale
 @Composable
 fun SigningTabContent(
     state: MainUiState,
+    deviceAuth: (title: String, action: () -> Unit) -> Unit,
+    onRetryVault: () -> Unit,
+    onStartNewVault: () -> Unit,
     onGenerateKeystore: (KeystoreGenerationConfig) -> Unit,
     onImportKeystore: (Uri, String, String, String, String) -> Unit,
     onDeleteKeystore: (String) -> Unit,
@@ -93,12 +97,14 @@ fun SigningTabContent(
     onOpenUrl: (String) -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
-    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var confirmNewVault by remember { mutableStateOf(false) }
+    // Müssen eine Bildschirmdrehung während der Dateiauswahl überleben, sonst geht das Ergebnis verloren.
+    var pendingImportUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var pendingDeleteRecord by remember { mutableStateOf<SigningKeystoreRecord?>(null) }
     var showSnippetsDialog by remember { mutableStateOf(false) }
 
-    var pendingExportZipKeystoreId by remember { mutableStateOf<String?>(null) }
-    var pendingExportRawKeystoreId by remember { mutableStateOf<String?>(null) }
+    var pendingExportZipKeystoreId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingExportRawKeystoreId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -312,6 +318,14 @@ fun SigningTabContent(
             }
         }
 
+        if (state.vaultError != null) {
+            VaultErrorCard(
+                message = state.vaultError,
+                onRetry = onRetryVault,
+                onStartNewVault = { confirmNewVault = true }
+            )
+        }
+
         // Saved Keystores Vault Section
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -339,7 +353,9 @@ fun SigningTabContent(
             }
         }
 
-        if (state.savedKeystores.isEmpty()) {
+        if (state.vaultError != null) {
+            Unit // Der Hinweis oben erklärt den Zustand; "kein Keystore vorhanden" wäre hier falsch.
+        } else if (state.savedKeystores.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -375,21 +391,25 @@ fun SigningTabContent(
                 KeystoreVaultItemCard(
                     record = record,
                     canPushToGitHub = state.connectedUser != null && !state.isPushingSecrets,
-                    onPushToRepo = { onRequestPushToRepo(record) },
+                    onPushToRepo = { deviceAuth("Keystore für GitHub freigeben") { onRequestPushToRepo(record) } },
                     onExportBackupZip = {
-                        pendingExportZipKeystoreId = record.id
-                        val slug = ZipPathUtils.sanitizeFileSlug(record.label)
-                        exportBackupZipLauncher.launch("$slug-signing-backup.zip")
+                        deviceAuth("Keystore-Backup exportieren") {
+                            pendingExportZipKeystoreId = record.id
+                            val slug = ZipPathUtils.sanitizeFileSlug(record.label)
+                            exportBackupZipLauncher.launch("$slug-signing-backup.zip")
+                        }
                     },
                     onExportRawKeystore = {
-                        pendingExportRawKeystoreId = record.id
-                        val slug = ZipPathUtils.sanitizeFileSlug(record.label)
-                        exportRawKeystoreLauncher.launch("$slug.keystore")
+                        deviceAuth("Keystore exportieren") {
+                            pendingExportRawKeystoreId = record.id
+                            val slug = ZipPathUtils.sanitizeFileSlug(record.label)
+                            exportRawKeystoreLauncher.launch("$slug.keystore")
+                        }
                     },
                     onCopyFingerprint = {
                         onCopyText("SHA-256 Fingerprint", record.sha256Fingerprint)
                     },
-                    onDelete = { pendingDeleteRecord = record }
+                    onDelete = { deviceAuth("Keystore löschen") { pendingDeleteRecord = record } }
                 )
             }
         }
@@ -448,12 +468,53 @@ fun SigningTabContent(
         )
     }
 
+    if (confirmNewVault) {
+        AlertDialog(
+            onDismissRequest = { confirmNewVault = false },
+            title = { Text("Neuen Tresor beginnen?") },
+            text = {
+                Text(
+                    "Der nicht lesbare Tresor wird beiseitegelegt, nicht gelöscht. Seine Keystores sind in der App " +
+                        "dann nicht mehr sichtbar. Du kannst sie aus deinen Backups neu importieren."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmNewVault = false
+                    onStartNewVault()
+                }) { Text("Neuen Tresor beginnen") }
+            },
+            dismissButton = { TextButton(onClick = { confirmNewVault = false }) { Text("Abbrechen") } }
+        )
+    }
+
     if (showSnippetsDialog) {
         SigningSnippetsDialog(
             onDismiss = { showSnippetsDialog = false },
             onCopyGradle = { onCopyText("Gradle Signing Snippet", KeystoreGenerator.buildGradleSigningSnippet()) },
             onCopyWorkflow = { onCopyText("GitHub Actions Signing Snippet", KeystoreGenerator.buildWorkflowSigningSnippet()) }
         )
+    }
+}
+
+@Composable
+private fun VaultErrorCard(message: String, onRetry: () -> Unit, onStartNewVault: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = message,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) { Text("Erneut versuchen") }
+            TextButton(onClick = onStartNewVault, modifier = Modifier.fillMaxWidth()) {
+                Text("Neuen Tresor beginnen")
+            }
+        }
     }
 }
 

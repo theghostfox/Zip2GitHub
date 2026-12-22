@@ -32,6 +32,9 @@ class TokenStorage(context: Context) {
             .apply()
     }
 
+    fun hasToken(): Boolean = prefs.contains(KEY_TOKEN_ENC)
+
+    /** null, wenn kein Token gespeichert oder er gerade nicht lesbar ist; gelöscht wird er dabei nicht. */
     fun getToken(): String? {
         val encStr = prefs.getString(KEY_TOKEN_ENC, null) ?: return null
         val ivStr = prefs.getString(KEY_TOKEN_IV, null) ?: return null
@@ -41,10 +44,7 @@ class TokenStorage(context: Context) {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_LENGTH, iv))
             String(cipher.doFinal(encrypted), StandardCharsets.UTF_8)
-        }.getOrElse {
-            clearToken()
-            null
-        }
+        }.getOrNull()
     }
 
     fun clearToken() {

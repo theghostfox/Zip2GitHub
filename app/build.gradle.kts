@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val ciVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.1.0"
-val ciVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 2
+val ciVersionName = providers.gradleProperty("appVersionName").orNull ?: "1.2.0"
+val ciVersionCode = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 3
 
 val releaseStoreFile = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }?.let { file(it) }
 val releaseStorePassword = System.getenv("KEYSTORE_PASSWORD")
@@ -52,13 +52,10 @@ android {
         }
         release {
             isMinifyEnabled = false
-            // Signiert Release-APK automatisch mit eigenem Keystore (falls via GitHub Secrets gesetzt)
-            // oder mit Debug-Key-Fallback, damit die APK direkt auf Android installierbar bleibt.
-            signingConfig = if (hasCustomReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // Ohne eigenen Keystore bleibt die Release-APK unsigniert. Bewusst KEIN Debug-Key als Ersatz:
+            // Der ist auf GitHub-Runnern bei jedem Build neu, Updates ließen sich dann nicht installieren
+            // und eine Neuinstallation würde den Keystore-Tresor löschen.
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -78,6 +75,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     packaging {
@@ -115,5 +116,14 @@ dependencies {
     implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.robolectric:robolectric:4.14.1") {
+        // Nur für natives Rendern nötig; die Tests prüfen Verhalten, keine Pixel.
+        exclude(group = "org.robolectric", module = "nativeruntime-dist-compat")
+    }
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation(composeBom)
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

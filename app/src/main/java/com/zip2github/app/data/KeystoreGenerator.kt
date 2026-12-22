@@ -265,11 +265,9 @@ signingConfigs {
 }
 buildTypes {
     release {
-        signingConfig = if (hasCustomReleaseSigning) {
-            signingConfigs.getByName("release")
-        } else {
-            signingConfigs.getByName("debug")
-        }
+        // Ohne Keystore bleibt die APK unsigniert. Bewusst KEIN Debug-Key als Ersatz: Der ist auf
+        // GitHub-Runnern bei jedem Build neu, Updates ließen sich dann nicht installieren.
+        signingConfig = signingConfigs.findByName("release")
     }
 }
     """.trimIndent()
@@ -283,6 +281,9 @@ buildTypes {
     if [ -n "${'$'}KEYSTORE_BASE64" ]; then
       echo "${'$'}KEYSTORE_BASE64" | base64 --decode > "${'$'}{{ runner.temp }}/release.keystore"
       echo "KEYSTORE_FILE=${'$'}{{ runner.temp }}/release.keystore" >> "${'$'}GITHUB_ENV"
+    else
+      echo "::error::Secret KEYSTORE_BASE64 fehlt - Release kann nicht signiert werden."
+      exit 1
     fi
 
 - name: Build Signed Release APK
@@ -290,7 +291,9 @@ buildTypes {
     KEYSTORE_PASSWORD: ${'$'}{{ secrets.KEYSTORE_PASSWORD }}
     KEY_ALIAS: ${'$'}{{ secrets.KEY_ALIAS }}
     KEY_PASSWORD: ${'$'}{{ secrets.KEY_PASSWORD }}
-  run: gradle assembleRelease --no-daemon
+  run: |
+    chmod +x ./gradlew
+    ./gradlew assembleRelease --no-daemon
     """.trimIndent()
 
     private fun computeFingerprint(cert: X509Certificate, algorithm: String): String {

@@ -1,45 +1,52 @@
 package com.zip2github.app.data
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
-class KeystoreVaultStorage(context: Context) {
+/** Der Tresor existiert, lässt sich aber nicht lesen. Er darf dann keinesfalls überschrieben werden. */
+class VaultUnreadableException(cause: Throwable) : IOException(
+    "Der Keystore-Tresor konnte nicht entschlüsselt werden (${cause.message ?: cause.javaClass.simpleName}). " +
+        "Es wurde nichts verändert.",
+    cause
+)
 
-    private val vaultFile = File(context.applicationContext.filesDir, VAULT_FILENAME)
+class KeystoreVaultStorage(
+    private val vaultFile: File,
+    private val crypto: VaultCrypto
+) {
+    constructor(context: Context) : this(
+        File(context.applicationContext.filesDir, VAULT_FILENAME),
+        AndroidKeystoreCrypto(KEY_ALIAS)
+    )
 
+    /** @throws VaultUnreadableException wenn ein vorhandener Tresor nicht gelesen werden kann. */
     @Synchronized
     fun listAll(): List<SigningKeystoreRecord> {
         if (!vaultFile.exists()) return emptyList()
-        return runCatching {
-            val raw = vaultFile.readBytes()
-            if (raw.size <= IV_LENGTH) return emptyList()
-            val iv = raw.copyOfRange(0, IV_LENGTH)
-            val cipherText = raw.copyOfRange(IV_LENGTH, raw.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_LENGTH, iv))
-            val plainJson = String(cipher.doFinal(cipherText), StandardCharsets.UTF_8)
-            parseRecords(plainJson)
-        }.getOrElse {
-            emptyList()
+        return try {
+            readRecords()
+        } catch (_: Exception) {
+            // Der Android Keystore meldet gelegentlich vorübergehende Fehler – einmal wiederholen.
+            try {
+                readRecords()
+            } catch (e: Exception) {
+                throw VaultUnreadableException(e)
+            }
         }
     }
 
     @Synchronized
     fun save(record: SigningKeystoreRecord): List<SigningKeystoreRecord> {
-        val current = listAll().filterNot { it.id == record.id }.toMutableList()
-        current.add(0, record)
-        writeAll(current)
-        return current
+        val updated = listOf(record) + listAll().filterNot { it.id == record.id }
+        writeAll(updated)
+        return updated
     }
 
     @Synchronized
@@ -49,23 +56,25 @@ class KeystoreVaultStorage(context: Context) {
         return updated
     }
 
+    /** Legt einen unlesbaren Tresor beiseite, damit ein neuer beginnen kann. Löscht nichts. */
+    @Synchronized
+    fun setAsideUnreadableVault() {
+        if (!vaultFile.exists()) return
+        val target = File(vaultFile.parentFile, "${vaultFile.name}.unreadable-${System.currentTimeMillis()}")
+        Files.move(vaultFile.toPath(), target.toPath())
+    }
+
+    private fun readRecords(): List<SigningKeystoreRecord> =
+        parseRecords(String(crypto.decrypt(vaultFile.readBytes()), StandardCharsets.UTF_8))
+
     private fun writeAll(records: List<SigningKeystoreRecord>) {
-        val json = serializeRecords(records).toByteArray(StandardCharsets.UTF_8)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv
-        val encrypted = cipher.doFinal(json)
-
-        val payload = ByteArray(iv.size + encrypted.size)
-        System.arraycopy(iv, 0, payload, 0, iv.size)
-        System.arraycopy(encrypted, 0, payload, iv.size, encrypted.size)
-
-        val tmpFile = File(vaultFile.parentFile, "$VAULT_FILENAME.tmp")
-        tmpFile.writeBytes(payload)
-        if (!tmpFile.renameTo(vaultFile)) {
-            vaultFile.writeBytes(payload)
-            runCatching { tmpFile.delete() }
+        val payload = crypto.encrypt(serializeRecords(records).toByteArray(StandardCharsets.UTF_8))
+        val tmpFile = File(vaultFile.parentFile, "${vaultFile.name}.tmp")
+        FileOutputStream(tmpFile).use { out ->
+            out.write(payload)
+            out.fd.sync()
         }
+        Files.move(tmpFile.toPath(), vaultFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
 
     private fun serializeRecords(records: List<SigningKeystoreRecord>): String {
@@ -116,30 +125,8 @@ class KeystoreVaultStorage(context: Context) {
         return list
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
-
-        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
-    }
-
-    companion object {
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "zip2github_vault_aes_key_v1"
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val GCM_TAG_LENGTH = 128
-        private const val IV_LENGTH = 12
-        private const val VAULT_FILENAME = "keystore_vault_v1.enc"
+    private companion object {
+        const val KEY_ALIAS = "zip2github_vault_aes_key_v1"
+        const val VAULT_FILENAME = "keystore_vault_v1.enc"
     }
 }

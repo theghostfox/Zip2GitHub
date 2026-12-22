@@ -15,6 +15,7 @@ import kotlin.coroutines.coroutineContext
 object ZipProcessor {
 
     const val MAX_SINGLE_FILE_BYTES: Long = 95L * 1024L * 1024L
+    private const val STAGING_PREFIX = "zip_staging_"
     private const val MAX_TOTAL_FILES: Int = 5000
 
     suspend fun inspectZip(
@@ -87,9 +88,12 @@ object ZipProcessor {
         uri: Uri,
         stripRootFolder: Boolean,
         ignoreGitDir: Boolean,
-        rootFolderToStrip: String?
+        rootFolderToStrip: String?,
+        excludedRepoPaths: Set<String> = emptySet()
     ): StagingExtraction = withContext(Dispatchers.IO) {
-        val stagingDir = File(context.cacheDir, "zip_staging_${System.currentTimeMillis()}")
+        // Reste früherer Uploads entfernen, die das System mitten im Vorgang beendet hat.
+        context.cacheDir.listFiles { f -> f.name.startsWith(STAGING_PREFIX) }?.forEach { it.deleteRecursively() }
+        val stagingDir = File(context.cacheDir, "$STAGING_PREFIX${System.currentTimeMillis()}")
         if (!stagingDir.mkdirs()) {
             throw IllegalStateException("Temporäres Verzeichnis konnte nicht erstellt werden.")
         }
@@ -113,6 +117,11 @@ object ZipProcessor {
                                     ZipPathUtils.stripRootFolder(normalized, rootFolderToStrip)
                                 } else {
                                     normalized
+                                }
+                                if (finalRepoPath in excludedRepoPaths) {
+                                    zis.closeEntry()
+                                    entry = zis.nextEntry
+                                    continue
                                 }
 
                                 val outFile = File(stagingDir, finalRepoPath)

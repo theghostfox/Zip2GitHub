@@ -1,106 +1,128 @@
 package com.zip2github.app.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
 import java.net.URLEncoder
-import java.util.Base64
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
-class GitHubApiException(
-    val statusCode: Int,
-    override val message: String
-) : IOException(message)
-
-class GitHubApiClient {
-
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .build()
-
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+class GitHubApiClient(
+    private val baseUrl: String = "https://api.github.com",
+    userAgent: String = "Zip2GitHub-Android",
+    private val sleep: suspend (Long) -> Unit = { delay(it) }
+) {
+    private val http = GitHubHttp(userAgent, sleep)
+    private val blobStartLock = Mutex()
+    private var lastBlobStartMs = 0L
 
     suspend fun verifyToken(token: String): GitHubUser = withContext(Dispatchers.IO) {
-        val response = executeJson(
-            method = "GET",
-            url = "$BASE_URL/user",
-            token = token
-        )
-        val obj = JSONObject(response.body)
+        val obj = JSONObject(request("GET", "/user", token).body)
         val login = obj.getString("login")
         val name = obj.optString("name", "").takeIf { it.isNotBlank() && it != "null" } ?: login
         val htmlUrl = obj.optString("html_url", "https://github.com/$login")
         GitHubUser(login = login, displayName = name, htmlUrl = htmlUrl)
     }
 
+    /** Alle beschreibbaren Repos, auch aus Organisationen; archivierte sind nicht beschreibbar. */
     suspend fun listRepositories(token: String): List<GitHubRepo> = withContext(Dispatchers.IO) {
-        val response = executeJson(
-            method = "GET",
-            url = "$BASE_URL/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator",
-            token = token
-        )
-        val array = JSONArray(response.body)
-        val list = mutableListOf<GitHubRepo>()
-        for (i in 0 until array.length()) {
-            val obj = array.getJSONObject(i)
-            val ownerObj = obj.getJSONObject("owner")
-            val desc = obj.optString("description", "").let { if (it == "null") "" else it }
-            list.add(
-                GitHubRepo(
-                    name = obj.getString("name"),
-                    fullName = obj.getString("full_name"),
-                    owner = ownerObj.getString("login"),
-                    isPrivate = obj.optBoolean("private", false),
-                    defaultBranch = obj.optString("default_branch", "main"),
-                    description = desc,
-                    htmlUrl = obj.getString("html_url"),
-                    updatedAt = obj.optString("updated_at", "")
-                )
+        fetchAllPages(
+            token,
+            "/user/repos?sort=updated&affiliation=owner,collaborator,organization_member"
+        ).filter { obj ->
+            !obj.optBoolean("archived", false) &&
+                obj.optJSONObject("permissions")?.optBoolean("push", true) != false
+        }.map { obj ->
+            GitHubRepo(
+                name = obj.getString("name"),
+                fullName = obj.getString("full_name"),
+                owner = obj.getJSONObject("owner").getString("login"),
+                isPrivate = obj.optBoolean("private", false),
+                defaultBranch = obj.optString("default_branch", "main"),
+                description = obj.optString("description", "").let { if (it == "null") "" else it },
+                htmlUrl = obj.getString("html_url"),
+                updatedAt = obj.optString("updated_at", "")
             )
-        }
-        list
+        }.distinctBy { it.fullName }
     }
 
     suspend fun listBranches(token: String, owner: String, repo: String): List<GitHubBranch> =
         withContext(Dispatchers.IO) {
             try {
-                val response = executeJson(
-                    method = "GET",
-                    url = "$BASE_URL/repos/$owner/$repo/branches?per_page=100",
-                    token = token
-                )
-                val array = JSONArray(response.body)
-                val branches = mutableListOf<GitHubBranch>()
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    branches.add(
-                        GitHubBranch(
-                            name = obj.getString("name"),
-                            sha = obj.getJSONObject("commit").getString("sha")
-                        )
+                fetchAllPages(token, "/repos/$owner/$repo/branches?").map { obj ->
+                    GitHubBranch(
+                        name = obj.getString("name"),
+                        sha = obj.getJSONObject("commit").getString("sha")
                     )
                 }
-                branches
             } catch (e: GitHubApiException) {
                 if (e.statusCode == 404 || e.statusCode == 409) emptyList() else throw e
             }
         }
+
+    private suspend fun fetchAllPages(token: String, pathWithQuery: String): List<JSONObject> {
+        val result = mutableListOf<JSONObject>()
+        for (page in 1..MAX_PAGES) {
+            val separator = if (pathWithQuery.endsWith("?")) "" else "&"
+            val array = JSONArray(
+                request("GET", "$pathWithQuery${separator}per_page=$PAGE_SIZE&page=$page", token).body
+            )
+            for (i in 0 until array.length()) result.add(array.getJSONObject(i))
+            if (array.length() < PAGE_SIZE) break
+        }
+        return result
+    }
+
+    // ---------------------------------------------------------------------
+    // Prüfungen vor dem Upload
+    // ---------------------------------------------------------------------
+
+    /** Namen der vier Signing-Secrets, die im Repo schon existieren und überschrieben würden. */
+    suspend fun findExistingSigningSecrets(token: String, owner: String, repo: String): List<String> =
+        withContext(Dispatchers.IO) {
+            val json = JSONObject(request("GET", "/repos/$owner/$repo/actions/secrets?per_page=100", token).body)
+            val secrets = json.optJSONArray("secrets") ?: JSONArray()
+            val names = (0 until secrets.length()).map { secrets.getJSONObject(it).getString("name") }
+            SIGNING_SECRET_NAMES.filter { it in names }
+        }
+
+    /** Dateien, die beim vollständigen Ersetzen aus dem bestehenden Ziel-Branch verschwinden. */
+    suspend fun previewDeletions(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String,
+        newPaths: Set<String>
+    ): DeletionPreview = withContext(Dispatchers.IO) {
+        // Existenz des Repos zuerst prüfen: Ein Tippfehler sähe sonst wie ein leerer Branch aus.
+        request("GET", "/repos/$owner/$repo", token)
+        val headSha = getBranchHeadShaOrNull(token, owner, repo, branch)
+            ?: return@withContext DeletionPreview(emptyList(), isIncomplete = false)
+        val snapshot = getTreeSnapshot(token, owner, repo, getCommitTreeSha(token, owner, repo, headSha))
+        DeletionPreview(
+            paths = snapshot.entries.keys.filter { it !in newPaths }.sorted(),
+            isIncomplete = snapshot.truncated
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // Signing-Secrets
+    // ---------------------------------------------------------------------
 
     suspend fun uploadSigningSecrets(
         token: String,
@@ -112,27 +134,14 @@ class GitHubApiClient {
         onStep?.invoke("Hole GitHub Actions Public Key für $owner/$repo...")
         val publicKey = getActionsPublicKeyWithRetry(token, owner, repo)
 
-        val secretPairs = listOf(
-            "KEYSTORE_BASE64" to keystore.keystoreBase64,
-            "KEYSTORE_PASSWORD" to keystore.storePassword,
-            "KEY_ALIAS" to keystore.alias,
-            "KEY_PASSWORD" to keystore.keyPassword
-        )
-
-        for ((name, value) in secretPairs) {
+        val values = listOf(keystore.keystoreBase64, keystore.storePassword, keystore.alias, keystore.keyPassword)
+        for ((name, value) in SIGNING_SECRET_NAMES.zip(values)) {
             ensureActive()
             onStep?.invoke("Verschlüssele & lade Secret '$name' hoch...")
-            val encryptedBase64 = LibsodiumSealedBox.sealToBase64(value, publicKey.keyBase64)
-            val payload = JSONObject().apply {
-                put("encrypted_value", encryptedBase64)
-                put("key_id", publicKey.keyId)
-            }
-            executeJson(
-                method = "PUT",
-                url = "$BASE_URL/repos/$owner/$repo/actions/secrets/$name",
-                token = token,
-                body = payload.toString()
-            )
+            val payload = JSONObject()
+                .put("encrypted_value", LibsodiumSealedBox.sealToBase64(value, publicKey.keyBase64))
+                .put("key_id", publicKey.keyId)
+            request("PUT", "/repos/$owner/$repo/actions/secrets/$name", token, payload)
         }
 
         val repoUrl = "https://github.com/$owner/$repo"
@@ -141,7 +150,7 @@ class GitHubApiClient {
             repoUrl = repoUrl,
             secretsUrl = "$repoUrl/settings/secrets/actions",
             keystoreLabel = keystore.label,
-            uploadedSecretNames = secretPairs.map { it.first }
+            uploadedSecretNames = SIGNING_SECRET_NAMES
         )
     }
 
@@ -151,30 +160,22 @@ class GitHubApiClient {
         repo: String,
         maxAttempts: Int = 5
     ): GitHubActionsPublicKey {
-        var lastErr: Exception? = null
-        repeat(maxAttempts) { attempt ->
+        var attempt = 0
+        while (true) {
             try {
-                val resp = executeJson(
-                    method = "GET",
-                    url = "$BASE_URL/repos/$owner/$repo/actions/secrets/public-key",
-                    token = token
-                )
-                val obj = JSONObject(resp.body)
-                return GitHubActionsPublicKey(
-                    keyId = obj.getString("key_id"),
-                    keyBase64 = obj.getString("key")
-                )
+                val obj = JSONObject(request("GET", "/repos/$owner/$repo/actions/secrets/public-key", token).body)
+                return GitHubActionsPublicKey(keyId = obj.getString("key_id"), keyBase64 = obj.getString("key"))
             } catch (e: GitHubApiException) {
-                lastErr = e
-                if (e.statusCode == 404 && attempt < maxAttempts - 1) {
-                    delay(800L * (attempt + 1))
-                } else {
-                    throw e
-                }
+                attempt++
+                if (e.statusCode != 404 || attempt >= maxAttempts) throw e
+                sleep(800L * attempt)
             }
         }
-        throw lastErr ?: GitHubApiException(404, "GitHub Actions Public Key konnte nicht abgerufen werden.")
     }
+
+    // ---------------------------------------------------------------------
+    // Upload
+    // ---------------------------------------------------------------------
 
     suspend fun uploadZipToGitHub(
         token: String,
@@ -183,343 +184,490 @@ class GitHubApiClient {
         onProgress: (UploadProgress) -> Unit
     ): UploadResult = withContext(Dispatchers.IO) {
         require(stagedFiles.isNotEmpty()) { "Keine Dateien zum Hochladen vorhanden." }
-
-        val targetBranch = config.branch.trim().ifBlank { "main" }
-        var owner = config.owner.trim()
-        var repoName = config.repoName.trim()
-        var repoUrl: String
-        var defaultBranch: String
-        var parentCommitSha: String? = null
-        var baseTreeSha: String? = null
-        var targetBranchExists = false
-        var signingUploaded = false
-        var signingWarning: String? = null
-
-        if (config.mode == UploadMode.CREATE_NEW) {
-            onProgress(
-                UploadProgress(
-                    stage = "Repository wird erstellt...",
-                    detail = repoName,
-                    fraction = 0.05f,
-                    logLine = "Erstelle neues Repository '$repoName' (${if (config.isPrivate) "Privat" else "Öffentlich"})..."
+        val lastProgress = AtomicReference<UploadProgress?>(null)
+        val report: (UploadProgress) -> Unit = {
+            lastProgress.set(it)
+            onProgress(it)
+        }
+        withRateLimitNotice(
+            onWait = { text ->
+                val last = lastProgress.get()
+                onProgress(
+                    UploadProgress(last?.stage ?: "Warte auf GitHub...", text, last?.fraction ?: 0f, logLine = text)
                 )
-            )
-            val createBody = JSONObject().apply {
-                put("name", repoName)
-                if (config.description.isNotBlank()) put("description", config.description.trim())
-                put("private", config.isPrivate)
-                put("auto_init", true)
             }
-            val createdResp = executeJson(
-                method = "POST",
-                url = "$BASE_URL/user/repos",
-                token = token,
-                body = createBody.toString()
-            )
-            val repoObj = JSONObject(createdResp.body)
-            owner = repoObj.getJSONObject("owner").getString("login")
-            repoName = repoObj.getString("name")
-            repoUrl = repoObj.getString("html_url")
-            defaultBranch = repoObj.optString("default_branch", "main")
+        ) {
+            runUpload(token, config, stagedFiles, report)
+        }
+    }
 
+    private class UploadTarget(
+        val owner: String,
+        val repo: String,
+        val repoUrl: String,
+        val parentCommitSha: String,
+        val branchExists: Boolean,
+        /** true, wenn dieser Upload den Branch schon angelegt hat (leeres Repository). */
+        val bootstrapped: Boolean = false,
+        val signing: SigningOutcome? = null
+    )
+
+    private class SigningOutcome(val uploaded: Boolean, val warning: String?)
+
+    private suspend fun runUpload(
+        token: String,
+        config: UploadConfig,
+        stagedFiles: List<StagedFile>,
+        onProgress: (UploadProgress) -> Unit
+    ): UploadResult {
+        val branch = config.branch.trim().ifBlank { "main" }
+        val target = if (config.mode == UploadMode.CREATE_NEW) {
+            createRepository(token, config, branch, onProgress)
+        } else {
+            resolveExistingRepository(token, config, branch, stagedFiles, onProgress)
+        }
+        val owner = target.owner
+        val repo = target.repo
+
+        val parentTreeSha = getCommitTreeSha(token, owner, repo, target.parentCommitSha)
+        val parentTree = getTreeSnapshot(token, owner, repo, parentTreeSha)
+        val keepExisting = config.mode == UploadMode.UPDATE_EXISTING &&
+            config.updateStrategy == UpdateStrategy.MERGE_KEEP_EXISTING
+
+        val newTreeSha = uploadTree(
+            token = token,
+            owner = owner,
+            repo = repo,
+            stagedFiles = stagedFiles,
+            knownShas = parentTree.entries.values.toSet(),
+            baseTreeSha = parentTreeSha.takeIf { keepExisting },
+            onProgress = onProgress
+        )
+        val contentChanged = newTreeSha != parentTreeSha
+
+        val commitSha = if (contentChanged) {
             onProgress(
                 UploadProgress(
-                    stage = "Initialisiere Git-Datenbank...",
-                    detail = "$owner/$repoName",
-                    fraction = 0.10f,
-                    logLine = "Repository erstellt: $repoUrl (Standard-Branch: $defaultBranch)"
+                    stage = "Erstelle Commit...",
+                    detail = config.commitMessage.take(60),
+                    fraction = 0.86f,
+                    logLine = "Erstelle Commit auf Tree ${newTreeSha.take(7)}..."
                 )
             )
-
-            val initialSha = getBranchHeadShaWithRetry(token, owner, repoName, defaultBranch)
-                ?: throw GitHubApiException(
-                    500,
-                    "Repository wurde erstellt, aber der initiale Branch '$defaultBranch' war nicht rechtzeitig bereit."
-                )
-            parentCommitSha = initialSha
-            targetBranchExists = (targetBranch == defaultBranch)
+            val payload = JSONObject()
+                .put("message", config.commitMessage.trim().ifBlank { "Upload via Zip2GitHub" })
+                .put("tree", newTreeSha)
+                .put("parents", JSONArray().put(target.parentCommitSha))
+            JSONObject(request("POST", "/repos/$owner/$repo/git/commits", token, payload).body).getString("sha")
         } else {
             onProgress(
                 UploadProgress(
-                    stage = "Prüfe bestehendes Repository...",
-                    detail = "$owner/$repoName",
-                    fraction = 0.05f,
-                    logLine = "Lade Repository-Metadaten für $owner/$repoName..."
+                    stage = "Keine Änderungen",
+                    detail = "Inhalt ist identisch",
+                    fraction = 0.86f,
+                    logLine = "Der Inhalt ist identisch mit dem letzten Stand – es wird kein leerer Commit erzeugt."
                 )
             )
-            val repoResp = executeJson(
-                method = "GET",
-                url = "$BASE_URL/repos/$owner/$repoName",
-                token = token
-            )
-            val repoObj = JSONObject(repoResp.body)
-            owner = repoObj.getJSONObject("owner").getString("login")
-            repoName = repoObj.getString("name")
-            repoUrl = repoObj.getString("html_url")
-            defaultBranch = repoObj.optString("default_branch", "main")
-
-            val existingTargetSha = getBranchHeadShaOrNull(token, owner, repoName, targetBranch)
-            if (existingTargetSha != null) {
-                parentCommitSha = existingTargetSha
-                targetBranchExists = true
-                onProgress(
-                    UploadProgress(
-                        stage = "Branch gefunden",
-                        detail = "Branch '$targetBranch' (${existingTargetSha.take(7)})",
-                        fraction = 0.10f,
-                        logLine = "Bestehender Branch '$targetBranch' gefunden (HEAD: ${existingTargetSha.take(7)})."
-                    )
-                )
-            } else {
-                val defaultSha = getBranchHeadShaOrNull(token, owner, repoName, defaultBranch)
-                if (defaultSha != null) {
-                    parentCommitSha = defaultSha
-                    targetBranchExists = false
-                    onProgress(
-                        UploadProgress(
-                            stage = "Neuer Branch wird vorbereitet",
-                            detail = "Basis: $defaultBranch -> $targetBranch",
-                            fraction = 0.10f,
-                            logLine = "Branch '$targetBranch' existiert noch nicht – wird von '$defaultBranch' abgezweigt."
-                        )
-                    )
-                } else {
-                    config.signingKeystore?.let { ks ->
-                        val (ok, warn) = tryUploadSigningSecretsDuringFlow(token, owner, repoName, ks, onProgress)
-                        signingUploaded = ok
-                        signingWarning = warn
-                    }
-
-                    onProgress(
-                        UploadProgress(
-                            stage = "Leeres Repository wird initialisiert...",
-                            detail = stagedFiles.first().repoPath,
-                            fraction = 0.11f,
-                            logLine = "Repository ist komplett leer – initialisiere Branch '$targetBranch' mit erster Datei..."
-                        )
-                    )
-                    val firstFile = stagedFiles.first()
-                    val firstSha = bootstrapEmptyRepo(
-                        token = token,
-                        owner = owner,
-                        repo = repoName,
-                        branch = targetBranch,
-                        file = firstFile,
-                        commitMessage = config.commitMessage
-                    )
-                    if (stagedFiles.size == 1) {
-                        val (relUrl, relWarn) = maybeCreateRelease(token, owner, repoName, targetBranch, config, onProgress)
-                        return@withContext UploadResult(
-                            repoFullName = "$owner/$repoName",
-                            repoUrl = repoUrl,
-                            commitSha = firstSha,
-                            commitUrl = "$repoUrl/commit/$firstSha",
-                            branch = targetBranch,
-                            uploadedFileCount = 1,
-                            releaseUrl = relUrl,
-                            releaseWarning = relWarn,
-                            signingSecretsUploaded = signingUploaded,
-                            signingSecretsWarning = signingWarning
-                        )
-                    }
-                    parentCommitSha = firstSha
-                    targetBranchExists = true
-                }
-            }
-
-            if (config.updateStrategy == UpdateStrategy.MERGE_KEEP_EXISTING) {
-                val parentSha = parentCommitSha
-                if (parentSha != null) {
-                    baseTreeSha = getCommitTreeSha(token, owner, repoName, parentSha)
-                }
-            }
+            target.parentCommitSha
         }
 
-        val total = stagedFiles.size
-        val completed = AtomicInteger(0)
-        val semaphore = Semaphore(4)
+        // Signing-Secrets VOR dem Branch-Update hochladen, damit ausgelöste Workflows sie schon haben.
+        val signing = target.signing ?: config.signingKeystore?.let {
+            tryUploadSigningSecrets(token, owner, repo, it, onProgress)
+        }
 
+        if (contentChanged || !target.branchExists) {
+            updateBranch(token, owner, repo, branch, commitSha, target.branchExists, onProgress)
+        }
+
+        val (releaseUrl, releaseWarning) = maybeCreateRelease(token, owner, repo, branch, config, onProgress)
+
+        val noChanges = !contentChanged && !target.bootstrapped
         onProgress(
             UploadProgress(
-                stage = "Lade Dateien hoch (0 / $total)...",
-                detail = "Starte Blob-Upload",
-                fraction = 0.12f,
-                logLine = "Lade $total Dateien als Git-Blobs hoch..."
+                stage = "Abgeschlossen!",
+                detail = "$owner/$repo ($branch)",
+                fraction = 1.0f,
+                logLine = if (noChanges) {
+                    "Fertig! '$branch' war bereits aktuell (${commitSha.take(7)})."
+                } else {
+                    "Fertig! Commit ${commitSha.take(7)} erfolgreich veröffentlicht."
+                }
+            )
+        )
+        return UploadResult(
+            repoFullName = "$owner/$repo",
+            repoUrl = target.repoUrl,
+            commitSha = commitSha,
+            commitUrl = "${target.repoUrl}/commit/$commitSha",
+            branch = branch,
+            uploadedFileCount = stagedFiles.size,
+            releaseUrl = releaseUrl,
+            releaseWarning = releaseWarning,
+            signingSecretsUploaded = signing?.uploaded == true,
+            signingSecretsWarning = signing?.warning,
+            noChanges = noChanges
+        )
+    }
+
+    private suspend fun createRepository(
+        token: String,
+        config: UploadConfig,
+        branch: String,
+        onProgress: (UploadProgress) -> Unit
+    ): UploadTarget {
+        val requestedName = config.repoName.trim()
+        onProgress(
+            UploadProgress(
+                stage = "Repository wird erstellt...",
+                detail = requestedName,
+                fraction = 0.05f,
+                logLine = "Erstelle neues Repository '$requestedName' (${if (config.isPrivate) "Privat" else "Öffentlich"})..."
+            )
+        )
+        val payload = JSONObject()
+            .put("name", requestedName)
+            .put("private", config.isPrivate)
+            .put("auto_init", true)
+        if (config.description.isNotBlank()) payload.put("description", config.description.trim())
+        val created = JSONObject(request("POST", "/user/repos", token, payload, retryOnNetworkError = false).body)
+        val owner = created.getJSONObject("owner").getString("login")
+        val repo = created.getString("name")
+        val repoUrl = created.getString("html_url")
+        val defaultBranch = created.optString("default_branch", "main")
+        onProgress(
+            UploadProgress(
+                stage = "Initialisiere Git-Datenbank...",
+                detail = "$owner/$repo",
+                fraction = 0.10f,
+                logLine = "Repository erstellt: $repoUrl (Standard-Branch: $defaultBranch)",
+                createdRepoFullName = "$owner/$repo"
             )
         )
 
-        val uploadedEntries: List<Pair<StagedFile, String>> = coroutineScope {
-            stagedFiles.map { staged ->
-                async(Dispatchers.IO) {
+        val initialSha = getBranchHeadShaWithRetry(token, owner, repo, defaultBranch)
+            ?: throw GitHubApiException(
+                500,
+                "Repository wurde erstellt, aber der initiale Branch '$defaultBranch' war nicht rechtzeitig bereit."
+            )
+        if (branch == defaultBranch) {
+            return UploadTarget(owner, repo, repoUrl, initialSha, branchExists = true)
+        }
+
+        // Der Code soll im Standard-Branch landen, nicht neben einem fast leeren '$defaultBranch'.
+        val renamed = try {
+            request(
+                "POST",
+                "/repos/$owner/$repo/branches/${encodePath(defaultBranch)}/rename",
+                token,
+                JSONObject().put("new_name", branch),
+                retryOnNetworkError = false
+            )
+            getBranchHeadShaWithRetry(token, owner, repo, branch) != null
+        } catch (e: GitHubApiException) {
+            false
+        }
+        onProgress(
+            UploadProgress(
+                stage = "Initialisiere Git-Datenbank...",
+                detail = "$owner/$repo",
+                fraction = 0.11f,
+                logLine = if (renamed) {
+                    "Standard-Branch von '$defaultBranch' in '$branch' umbenannt."
+                } else {
+                    "Hinweis: '$branch' wird angelegt, Standard-Branch bleibt '$defaultBranch'."
+                }
+            )
+        )
+        return UploadTarget(owner, repo, repoUrl, initialSha, branchExists = renamed)
+    }
+
+    private suspend fun resolveExistingRepository(
+        token: String,
+        config: UploadConfig,
+        branch: String,
+        stagedFiles: List<StagedFile>,
+        onProgress: (UploadProgress) -> Unit
+    ): UploadTarget {
+        val requested = "${config.owner.trim()}/${config.repoName.trim()}"
+        onProgress(
+            UploadProgress(
+                stage = "Prüfe bestehendes Repository...",
+                detail = requested,
+                fraction = 0.05f,
+                logLine = "Lade Repository-Metadaten für $requested..."
+            )
+        )
+        val repoObj = JSONObject(request("GET", "/repos/$requested", token).body)
+        val owner = repoObj.getJSONObject("owner").getString("login")
+        val repo = repoObj.getString("name")
+        val repoUrl = repoObj.getString("html_url")
+        val defaultBranch = repoObj.optString("default_branch", "main")
+
+        getBranchHeadShaOrNull(token, owner, repo, branch)?.let { sha ->
+            onProgress(
+                UploadProgress(
+                    stage = "Branch gefunden",
+                    detail = "Branch '$branch' (${sha.take(7)})",
+                    fraction = 0.10f,
+                    logLine = "Bestehender Branch '$branch' gefunden (HEAD: ${sha.take(7)})."
+                )
+            )
+            return UploadTarget(owner, repo, repoUrl, sha, branchExists = true)
+        }
+        getBranchHeadShaOrNull(token, owner, repo, defaultBranch)?.let { sha ->
+            onProgress(
+                UploadProgress(
+                    stage = "Neuer Branch wird vorbereitet",
+                    detail = "Basis: $defaultBranch -> $branch",
+                    fraction = 0.10f,
+                    logLine = "Branch '$branch' existiert noch nicht – wird von '$defaultBranch' abgezweigt."
+                )
+            )
+            return UploadTarget(owner, repo, repoUrl, sha, branchExists = false)
+        }
+
+        // Komplett leeres Repo: Die Git Data API braucht mindestens einen Commit.
+        val signing = config.signingKeystore?.let { tryUploadSigningSecrets(token, owner, repo, it, onProgress) }
+        val firstFile = stagedFiles.filterNot { it.repoPath.startsWith(".github/") }
+            .ifEmpty { stagedFiles }
+            .minBy { it.sizeBytes }
+        onProgress(
+            UploadProgress(
+                stage = "Leeres Repository wird initialisiert...",
+                detail = firstFile.repoPath,
+                fraction = 0.11f,
+                logLine = "Repository ist komplett leer – initialisiere Branch '$branch' mit erster Datei..."
+            )
+        )
+        val body = Base64FileJsonBody(
+            firstFile.file,
+            mapOf("message" to config.commitMessage.trim().ifBlank { "Initial commit via Zip2GitHub" }, "branch" to branch)
+        )
+        val sha = withContext(NonCancellable) {
+            val response = http.execute(
+                "PUT", "$baseUrl/repos/$owner/$repo/contents/${encodePath(firstFile.repoPath)}", token, body
+            )
+            JSONObject(response.body).getJSONObject("commit").getString("sha").also {
+                onProgress(
+                    UploadProgress("Repository initialisiert", firstFile.repoPath, 0.12f, publishedCommitSha = it)
+                )
+            }
+        }
+        return UploadTarget(owner, repo, repoUrl, sha, branchExists = true, bootstrapped = true, signing = signing)
+    }
+
+    /**
+     * Legt den neuen Git-Tree an und braucht dafür möglichst wenige Requests: Unveränderte Dateien
+     * werden nur referenziert, Textdateien gesammelt im Tree mitgeschickt, nur der Rest wird
+     * einzeln als Blob hochgeladen.
+     */
+    private suspend fun uploadTree(
+        token: String,
+        owner: String,
+        repo: String,
+        stagedFiles: List<StagedFile>,
+        knownShas: Set<String>,
+        baseTreeSha: String?,
+        onProgress: (UploadProgress) -> Unit
+    ): String {
+        val total = stagedFiles.size
+        onProgress(
+            UploadProgress(
+                stage = "Vergleiche $total Dateien...",
+                detail = "Berechne Git-Prüfsummen",
+                fraction = 0.12f,
+                logLine = "Vergleiche $total Dateien mit dem Stand auf GitHub..."
+            )
+        )
+        val shas = HashMap<String, String>(total)
+        val inlinePaths = HashSet<String>()
+        val blobUploads = LinkedHashMap<String, StagedFile>()
+        for (staged in stagedFiles) {
+            currentCoroutineContext().ensureActive()
+            val sha = GitBlobs.sha1(staged.file)
+            shas[staged.repoPath] = sha
+            when {
+                sha in knownShas -> Unit
+                GitBlobs.inlineTextOrNull(staged.file) != null -> inlinePaths.add(staged.repoPath)
+                else -> blobUploads.putIfAbsent(sha, staged)
+            }
+        }
+        onProgress(
+            UploadProgress(
+                stage = "Lade Dateien hoch...",
+                detail = "${inlinePaths.size} Text, ${blobUploads.size} Binär",
+                fraction = 0.15f,
+                logLine = "${total - inlinePaths.size - blobUploads.size} Dateien unverändert, " +
+                    "${inlinePaths.size} Textdateien gesammelt, ${blobUploads.size} einzeln hochzuladen."
+            )
+        )
+
+        uploadBlobs(token, owner, repo, blobUploads, onProgress)
+
+        val chunks = chunkForTree(stagedFiles, inlinePaths)
+        var treeSha = baseTreeSha
+        chunks.forEachIndexed { index, chunk ->
+            onProgress(
+                UploadProgress(
+                    stage = "Erstelle Git-Tree (${index + 1} / ${chunks.size})...",
+                    detail = "${chunk.size} Dateien",
+                    fraction = 0.65f + 0.18f * index / chunks.size,
+                    logLine = "Übertrage Dateipaket ${index + 1} von ${chunks.size} (${chunk.size} Dateien)..."
+                )
+            )
+            val entries = JSONArray()
+            for (staged in chunk) {
+                val entry = JSONObject()
+                    .put("path", staged.repoPath)
+                    .put("mode", staged.gitMode)
+                    .put("type", "blob")
+                if (staged.repoPath in inlinePaths) {
+                    entry.put("content", checkNotNull(GitBlobs.inlineTextOrNull(staged.file)))
+                } else {
+                    entry.put("sha", shas.getValue(staged.repoPath))
+                }
+                entries.put(entry)
+            }
+            val payload = JSONObject().put("tree", entries)
+            treeSha?.let { payload.put("base_tree", it) }
+            treeSha = JSONObject(request("POST", "/repos/$owner/$repo/git/trees", token, payload).body).getString("sha")
+        }
+        val finalSha = checkNotNull(treeSha)
+
+        // Vor dem Veröffentlichen sicherstellen, dass GitHub jede Datei byte-genau übernommen hat.
+        val created = getTreeSnapshot(token, owner, repo, finalSha)
+        val damaged = stagedFiles.firstOrNull { staged ->
+            val actual = created.entries[staged.repoPath]
+            if (actual == null) !created.truncated else actual != shas.getValue(staged.repoPath)
+        }
+        if (damaged != null) {
+            throw GitHubApiException(
+                0,
+                "Prüfsumme von '${damaged.repoPath}' stimmt nach der Übertragung nicht. Es wurde nichts veröffentlicht."
+            )
+        }
+        return finalSha
+    }
+
+    private fun chunkForTree(files: List<StagedFile>, inlinePaths: Set<String>): List<List<StagedFile>> {
+        val chunks = mutableListOf<MutableList<StagedFile>>()
+        var chunkBytes = 0L
+        for (file in files) {
+            val bytes = if (file.repoPath in inlinePaths) file.sizeBytes else 0L
+            val current = chunks.lastOrNull()
+            if (current == null || current.size >= MAX_TREE_CHUNK_ENTRIES || chunkBytes + bytes > MAX_TREE_CHUNK_BYTES) {
+                chunks.add(mutableListOf(file))
+                chunkBytes = bytes
+            } else {
+                current.add(file)
+                chunkBytes += bytes
+            }
+        }
+        return chunks
+    }
+
+    private suspend fun uploadBlobs(
+        token: String,
+        owner: String,
+        repo: String,
+        blobs: Map<String, StagedFile>,
+        onProgress: (UploadProgress) -> Unit
+    ) {
+        val completed = AtomicInteger(0)
+        val semaphore = Semaphore(MAX_PARALLEL_BLOBS)
+        coroutineScope {
+            blobs.map { (expectedSha, staged) ->
+                async {
                     semaphore.withPermit {
-                        ensureActive()
-                        val blobSha = createBlob(token, owner, repoName, staged)
+                        paceBlobStart()
+                        val body = Base64FileJsonBody(staged.file, mapOf("encoding" to "base64"))
+                        val response = http.execute("POST", "$baseUrl/repos/$owner/$repo/git/blobs", token, body)
+                        val actualSha = JSONObject(response.body).getString("sha")
+                        if (actualSha != expectedSha) {
+                            throw GitHubApiException(
+                                0,
+                                "Prüfsumme von '${staged.repoPath}' stimmt nach dem Upload nicht. Es wurde nichts veröffentlicht."
+                            )
+                        }
                         val done = completed.incrementAndGet()
-                        val fraction = 0.12f + (done.toFloat() / total.toFloat()) * 0.66f
                         onProgress(
                             UploadProgress(
-                                stage = "Lade Dateien hoch ($done / $total)...",
+                                stage = "Lade Binärdateien hoch ($done / ${blobs.size})...",
                                 detail = staged.repoPath,
-                                fraction = fraction
+                                fraction = 0.15f + 0.50f * done / blobs.size
                             )
                         )
-                        staged to blobSha
                     }
                 }
             }.awaitAll()
         }
-
-        onProgress(
-            UploadProgress(
-                stage = "Erstelle Git-Tree...",
-                detail = "$total Dateien verknüpfen",
-                fraction = 0.81f,
-                logLine = "Alle $total Dateien hochgeladen. Erstelle Git-Tree..."
-            )
-        )
-        val treeArray = JSONArray()
-        for ((staged, blobSha) in uploadedEntries) {
-            treeArray.put(
-                JSONObject().apply {
-                    put("path", staged.repoPath)
-                    put("mode", staged.gitMode)
-                    put("type", "blob")
-                    put("sha", blobSha)
-                }
-            )
-        }
-        val resolvedBaseTreeSha = baseTreeSha
-        val treePayload = JSONObject().apply {
-            if (resolvedBaseTreeSha != null) {
-                put("base_tree", resolvedBaseTreeSha)
-            }
-            put("tree", treeArray)
-        }
-        val treeResp = executeJson(
-            method = "POST",
-            url = "$BASE_URL/repos/$owner/$repoName/git/trees",
-            token = token,
-            body = treePayload.toString()
-        )
-        val newTreeSha = JSONObject(treeResp.body).getString("sha")
-
-        onProgress(
-            UploadProgress(
-                stage = "Erstelle Commit...",
-                detail = config.commitMessage.take(60),
-                fraction = 0.86f,
-                logLine = "Erstelle Commit auf Tree ${newTreeSha.take(7)}..."
-            )
-        )
-        val resolvedParentSha = parentCommitSha
-        val commitPayload = JSONObject().apply {
-            put("message", config.commitMessage.trim().ifBlank { "Upload via Zip2GitHub" })
-            put("tree", newTreeSha)
-            if (resolvedParentSha != null) {
-                put("parents", JSONArray().put(resolvedParentSha))
-            }
-        }
-        val commitResp = executeJson(
-            method = "POST",
-            url = "$BASE_URL/repos/$owner/$repoName/git/commits",
-            token = token,
-            body = commitPayload.toString()
-        )
-        val newCommitSha = JSONObject(commitResp.body).getString("sha")
-
-        // Signing Secrets VOR Branch-Update hochladen, damit getriggerte Workflows sie direkt haben
-        if (!signingUploaded && config.signingKeystore != null) {
-            val (ok, warn) = tryUploadSigningSecretsDuringFlow(
-                token = token,
-                owner = owner,
-                repo = repoName,
-                keystore = config.signingKeystore,
-                onProgress = onProgress
-            )
-            signingUploaded = ok
-            signingWarning = warn
-        }
-
-        onProgress(
-            UploadProgress(
-                stage = "Aktualisiere Branch '$targetBranch'...",
-                detail = "Commit ${newCommitSha.take(7)}",
-                fraction = 0.94f,
-                logLine = "Setze Branch '$targetBranch' auf Commit ${newCommitSha.take(7)}..."
-            )
-        )
-        if (targetBranchExists) {
-            val patchPayload = JSONObject().apply {
-                put("sha", newCommitSha)
-                put("force", false)
-            }
-            executeJson(
-                method = "PATCH",
-                url = "$BASE_URL/repos/$owner/$repoName/git/refs/heads/$targetBranch",
-                token = token,
-                body = patchPayload.toString()
-            )
-        } else {
-            val createRefPayload = JSONObject().apply {
-                put("ref", "refs/heads/$targetBranch")
-                put("sha", newCommitSha)
-            }
-            executeJson(
-                method = "POST",
-                url = "$BASE_URL/repos/$owner/$repoName/git/refs",
-                token = token,
-                body = createRefPayload.toString()
-            )
-        }
-
-        val (releaseUrl, releaseWarning) = maybeCreateRelease(
-            token = token,
-            owner = owner,
-            repo = repoName,
-            branch = targetBranch,
-            config = config,
-            onProgress = onProgress
-        )
-
-        onProgress(
-            UploadProgress(
-                stage = "Abgeschlossen!",
-                detail = "$owner/$repoName ($targetBranch)",
-                fraction = 1.0f,
-                logLine = "Fertig! Commit ${newCommitSha.take(7)} erfolgreich veröffentlicht."
-            )
-        )
-
-        UploadResult(
-            repoFullName = "$owner/$repoName",
-            repoUrl = repoUrl,
-            commitSha = newCommitSha,
-            commitUrl = "$repoUrl/commit/$newCommitSha",
-            branch = targetBranch,
-            uploadedFileCount = total,
-            releaseUrl = releaseUrl,
-            releaseWarning = releaseWarning,
-            signingSecretsUploaded = signingUploaded,
-            signingSecretsWarning = signingWarning
-        )
     }
 
-    private suspend fun tryUploadSigningSecretsDuringFlow(
+    /** GitHub erlaubt rund 80 schreibende Requests pro Minute – Blobs daher gleichmäßig starten. */
+    private suspend fun paceBlobStart() = blobStartLock.withLock {
+        val wait = lastBlobStartMs + BLOB_START_INTERVAL_MS - System.currentTimeMillis()
+        if (wait > 0) sleep(wait)
+        lastBlobStartMs = System.currentTimeMillis()
+    }
+
+    private suspend fun updateBranch(
+        token: String,
+        owner: String,
+        repo: String,
+        branch: String,
+        commitSha: String,
+        branchExists: Boolean,
+        onProgress: (UploadProgress) -> Unit
+    ) {
+        onProgress(
+            UploadProgress(
+                stage = "Aktualisiere Branch '$branch'...",
+                detail = "Commit ${commitSha.take(7)}",
+                fraction = 0.94f,
+                logLine = "Setze Branch '$branch' auf Commit ${commitSha.take(7)}..."
+            )
+        )
+        currentCoroutineContext().ensureActive()
+        // Ab hier nicht mehr abbrechbar: Sonst wäre unklar, ob der Commit veröffentlicht wurde.
+        withContext(NonCancellable) {
+            if (branchExists) {
+                request(
+                    "PATCH",
+                    "/repos/$owner/$repo/git/refs/heads/${encodePath(branch)}",
+                    token,
+                    JSONObject().put("sha", commitSha).put("force", false)
+                )
+            } else {
+                request(
+                    "POST",
+                    "/repos/$owner/$repo/git/refs",
+                    token,
+                    JSONObject().put("ref", "refs/heads/$branch").put("sha", commitSha)
+                )
+            }
+            onProgress(
+                UploadProgress(
+                    stage = "Branch aktualisiert",
+                    detail = "Commit ${commitSha.take(7)}",
+                    fraction = 0.96f,
+                    publishedCommitSha = commitSha
+                )
+            )
+        }
+    }
+
+    private suspend fun tryUploadSigningSecrets(
         token: String,
         owner: String,
         repo: String,
         keystore: SigningKeystoreRecord,
         onProgress: (UploadProgress) -> Unit
-    ): Pair<Boolean, String?> {
+    ): SigningOutcome {
         return try {
             uploadSigningSecrets(token, owner, repo, keystore) { stepText ->
                 onProgress(
-                    UploadProgress(
-                        stage = "Setze App-Signierung (Secrets)...",
-                        detail = stepText,
-                        fraction = 0.90f,
-                        logLine = stepText
-                    )
+                    UploadProgress("Setze App-Signierung (Secrets)...", stepText, 0.90f, logLine = stepText)
                 )
             }
             onProgress(
@@ -527,21 +675,16 @@ class GitHubApiClient {
                     stage = "Signing Secrets gesetzt",
                     detail = "Keystore '${keystore.label}' eingebunden",
                     fraction = 0.92f,
-                    logLine = "Alle 4 Signing-Secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) gespeichert."
+                    logLine = "Alle 4 Signing-Secrets (${SIGNING_SECRET_NAMES.joinToString()}) gespeichert."
                 )
             )
-            true to null
+            SigningOutcome(uploaded = true, warning = null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val warn = "Signing-Secrets konnten nicht hochgeladen werden: ${e.message}"
-            onProgress(
-                UploadProgress(
-                    stage = "Hinweis zu Signing-Secrets",
-                    detail = keystore.label,
-                    fraction = 0.92f,
-                    logLine = warn
-                )
-            )
-            false to warn
+            onProgress(UploadProgress("Hinweis zu Signing-Secrets", keystore.label, 0.92f, logLine = warn))
+            SigningOutcome(uploaded = false, warning = warn)
         }
     }
 
@@ -565,91 +708,32 @@ class GitHubApiClient {
             )
         )
         return try {
-            val payload = JSONObject().apply {
-                put("tag_name", tag)
-                put("target_commitish", branch)
-                put("name", title)
-                put("body", "Automatisch veröffentlicht über **Zip2GitHub**.")
-                put("draft", false)
-                put("prerelease", false)
-                put("generate_release_notes", true)
-            }
-            val resp = executeJson(
-                method = "POST",
-                url = "$BASE_URL/repos/$owner/$repo/releases",
-                token = token,
-                body = payload.toString()
-            )
-            val htmlUrl = JSONObject(resp.body).optString("html_url", "")
+            val payload = JSONObject()
+                .put("tag_name", tag)
+                .put("target_commitish", branch)
+                .put("name", title)
+                .put("body", "Automatisch veröffentlicht über **Zip2GitHub**.")
+                .put("draft", false)
+                .put("prerelease", false)
+                .put("generate_release_notes", true)
+            val response = request("POST", "/repos/$owner/$repo/releases", token, payload, retryOnNetworkError = false)
+            val htmlUrl = JSONObject(response.body).optString("html_url", "")
             onProgress(
-                UploadProgress(
-                    stage = "Release erstellt!",
-                    detail = tag,
-                    fraction = 0.99f,
-                    logLine = "GitHub Release erstellt: $htmlUrl"
-                )
+                UploadProgress("Release erstellt!", tag, 0.99f, logLine = "GitHub Release erstellt: $htmlUrl")
             )
             htmlUrl.takeIf { it.isNotBlank() } to null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            val warn = "Commit war erfolgreich, aber Release '$tag' konnte nicht erstellt werden: ${e.message}"
-            onProgress(
-                UploadProgress(
-                    stage = "Release-Hinweis",
-                    detail = tag,
-                    fraction = 0.99f,
-                    logLine = warn
-                )
-            )
+            val warn = "Dateien sind auf GitHub, aber Release '$tag' konnte nicht erstellt werden: ${e.message}"
+            onProgress(UploadProgress("Release-Hinweis", tag, 0.99f, logLine = warn))
             null to warn
         }
     }
 
-    private suspend fun createBlob(
-        token: String,
-        owner: String,
-        repo: String,
-        staged: StagedFile
-    ): String {
-        val rawBytes = staged.file.readBytes()
-        val encoded = Base64.getEncoder().encodeToString(rawBytes)
-        val payload = JSONObject().apply {
-            put("content", encoded)
-            put("encoding", "base64")
-        }
-        val resp = executeJson(
-            method = "POST",
-            url = "$BASE_URL/repos/$owner/$repo/git/blobs",
-            token = token,
-            body = payload.toString()
-        )
-        return JSONObject(resp.body).getString("sha")
-    }
-
-    private suspend fun bootstrapEmptyRepo(
-        token: String,
-        owner: String,
-        repo: String,
-        branch: String,
-        file: StagedFile,
-        commitMessage: String
-    ): String {
-        val encodedPath = file.repoPath.split("/").joinToString("/") { segment ->
-            URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
-        }
-        val contentBase64 = Base64.getEncoder().encodeToString(file.file.readBytes())
-        val payload = JSONObject().apply {
-            put("message", commitMessage.trim().ifBlank { "Initial commit via Zip2GitHub" })
-            put("content", contentBase64)
-            put("branch", branch)
-        }
-        val resp = executeJson(
-            method = "PUT",
-            url = "$BASE_URL/repos/$owner/$repo/contents/$encodedPath",
-            token = token,
-            body = payload.toString()
-        )
-        return JSONObject(resp.body).getJSONObject("commit").getString("sha")
-    }
+    // ---------------------------------------------------------------------
+    // Git-Hilfsaufrufe
+    // ---------------------------------------------------------------------
 
     private suspend fun getBranchHeadShaWithRetry(
         token: String,
@@ -659,141 +743,62 @@ class GitHubApiClient {
         maxAttempts: Int = 6
     ): String? {
         repeat(maxAttempts) { attempt ->
-            val sha = getBranchHeadShaOrNull(token, owner, repo, branch)
-            if (sha != null) return sha
-            delay(600L * (attempt + 1))
+            getBranchHeadShaOrNull(token, owner, repo, branch)?.let { return it }
+            sleep(600L * (attempt + 1))
         }
         return null
     }
 
-    private suspend fun getBranchHeadShaOrNull(
-        token: String,
-        owner: String,
-        repo: String,
-        branch: String
-    ): String? {
+    private suspend fun getBranchHeadShaOrNull(token: String, owner: String, repo: String, branch: String): String? {
         return try {
-            val resp = executeJson(
-                method = "GET",
-                url = "$BASE_URL/repos/$owner/$repo/git/ref/heads/$branch",
-                token = token
-            )
-            JSONObject(resp.body).getJSONObject("object").getString("sha")
+            val response = request("GET", "/repos/$owner/$repo/git/ref/heads/${encodePath(branch)}", token)
+            JSONObject(response.body).getJSONObject("object").getString("sha")
         } catch (e: GitHubApiException) {
             if (e.statusCode == 404 || e.statusCode == 409) null else throw e
         }
     }
 
-    private suspend fun getCommitTreeSha(
-        token: String,
-        owner: String,
-        repo: String,
-        commitSha: String
-    ): String {
-        val resp = executeJson(
-            method = "GET",
-            url = "$BASE_URL/repos/$owner/$repo/git/commits/$commitSha",
-            token = token
-        )
-        return JSONObject(resp.body).getJSONObject("tree").getString("sha")
+    private suspend fun getCommitTreeSha(token: String, owner: String, repo: String, commitSha: String): String =
+        JSONObject(request("GET", "/repos/$owner/$repo/git/commits/$commitSha", token).body)
+            .getJSONObject("tree").getString("sha")
+
+    private class TreeSnapshot(val entries: Map<String, String>, val truncated: Boolean)
+
+    private suspend fun getTreeSnapshot(token: String, owner: String, repo: String, treeSha: String): TreeSnapshot {
+        val json = JSONObject(request("GET", "/repos/$owner/$repo/git/trees/$treeSha?recursive=1", token).body)
+        val array = json.optJSONArray("tree") ?: JSONArray()
+        val entries = LinkedHashMap<String, String>(array.length())
+        for (i in 0 until array.length()) {
+            val entry = array.getJSONObject(i)
+            if (entry.optString("type") != "tree") entries[entry.getString("path")] = entry.getString("sha")
+        }
+        return TreeSnapshot(entries, json.optBoolean("truncated", false))
     }
 
-    private data class HttpResult(val code: Int, val body: String)
-
-    private suspend fun executeJson(
+    private suspend fun request(
         method: String,
-        url: String,
+        path: String,
         token: String,
-        body: String? = null,
-        maxRetries: Int = 3
+        json: JSONObject? = null,
+        retryOnNetworkError: Boolean = true
     ): HttpResult {
-        var lastError: Exception? = null
-        for (attempt in 0 until maxRetries) {
-            val requestBuilder = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .header("User-Agent", "Zip2GitHub-Android/1.1")
-
-            val reqBody = body?.toRequestBody(jsonMediaType)
-            when (method) {
-                "GET" -> requestBuilder.get()
-                "POST" -> requestBuilder.post(reqBody ?: "{}".toRequestBody(jsonMediaType))
-                "PATCH" -> requestBuilder.patch(reqBody ?: "{}".toRequestBody(jsonMediaType))
-                "PUT" -> requestBuilder.put(reqBody ?: "{}".toRequestBody(jsonMediaType))
-                else -> throw IllegalArgumentException("Nicht unterstützte HTTP-Methode: $method")
-            }
-
-            var successResult: HttpResult? = null
-            var retryWaitMs: Long? = null
-
-            try {
-                client.newCall(requestBuilder.build()).execute().use { resp ->
-                    val respBody = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        successResult = HttpResult(resp.code, respBody)
-                    } else {
-                        val retryAfterSec = resp.header("Retry-After")?.toLongOrNull()
-                        val isRateLimited = resp.code == 429 ||
-                            (resp.code == 403 && (retryAfterSec != null || respBody.contains("rate limit", ignoreCase = true)))
-                        val isTransientServerError = resp.code in listOf(500, 502, 503, 504)
-
-                        if ((isRateLimited || isTransientServerError) && attempt < maxRetries - 1) {
-                            retryWaitMs = ((retryAfterSec ?: (attempt + 1L) * 2L).coerceAtMost(15L)) * 1000L
-                        } else {
-                            throw GitHubApiException(
-                                statusCode = resp.code,
-                                message = buildFriendlyError(resp.code, respBody)
-                            )
-                        }
-                    }
-                }
-            } catch (e: GitHubApiException) {
-                throw e
-            } catch (e: IOException) {
-                lastError = e
-                if (attempt < maxRetries - 1) {
-                    retryWaitMs = 1000L * (attempt + 1)
-                } else {
-                    throw GitHubApiException(0, "Netzwerkfehler: ${e.localizedMessage ?: "Keine Verbindung zu GitHub"}")
-                }
-            }
-
-            if (successResult != null) {
-                return successResult!!
-            }
-            if (retryWaitMs != null) {
-                delay(retryWaitMs!!)
-            }
-        }
-        throw lastError ?: GitHubApiException(0, "Unbekannter Fehler bei der GitHub-Anfrage.")
-    }
-
-    private fun buildFriendlyError(code: Int, rawBody: String): String {
-        val apiMessage = runCatching {
-            val json = JSONObject(rawBody)
-            val mainMsg = json.optString("message", "")
-            val errors = json.optJSONArray("errors")
-            val detail = if (errors != null && errors.length() > 0) {
-                errors.optJSONObject(0)?.optString("message", "").orEmpty()
-            } else {
-                ""
-            }
-            listOf(mainMsg, detail).filter { it.isNotBlank() }.joinToString(" – ")
-        }.getOrDefault("")
-
-        return when (code) {
-            401 -> "Authentifizierung fehlgeschlagen (401): Token ungültig oder abgelaufen."
-            403 -> "Zugriff verweigert (403): Prüfe die Token-Berechtigungen ('repo' bzw. Contents, Secrets & Administration Read/Write). ${apiMessage.ifBlank { "" }}".trim()
-            404 -> "Nicht gefunden (404): Repository, Branch oder Actions-Endpoint nicht verfügbar. ${apiMessage.ifBlank { "" }}".trim()
-            409 -> "Konflikt (409): ${apiMessage.ifBlank { "Repository-Zustand erlaubt diese Aktion nicht." }}"
-            422 -> "Ungültige Anfrage (422): ${apiMessage.ifBlank { "Name existiert möglicherweise schon oder Eingabe ist ungültig." }}"
-            else -> "GitHub API Fehler ($code): ${apiMessage.ifBlank { rawBody.take(180) }}"
-        }
+        val body: RequestBody? = json?.toString()?.toRequestBody(JSON_MEDIA_TYPE)
+        return http.execute(method, baseUrl + path, token, body, retryOnNetworkError)
     }
 
     companion object {
-        private const val BASE_URL = "https://api.github.com"
+        val SIGNING_SECRET_NAMES = listOf("KEYSTORE_BASE64", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+
+        private const val PAGE_SIZE = 100
+        private const val MAX_PAGES = 20
+        private const val MAX_PARALLEL_BLOBS = 4
+        private const val BLOB_START_INTERVAL_MS = 750L
+        private const val MAX_TREE_CHUNK_ENTRIES = 1000
+        private const val MAX_TREE_CHUNK_BYTES = 2L * 1024L * 1024L
+
+        /** Kodiert jedes Segment einzeln, damit z. B. '#' im Branch-Namen die URL nicht abschneidet. */
+        internal fun encodePath(path: String): String = path.split("/").joinToString("/") { segment ->
+            URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+        }
     }
 }

@@ -29,10 +29,8 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Setup Gradle 8.9
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
 
       - name: Accept Android SDK Licenses
         run: |
@@ -40,13 +38,28 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
-      - name: Decode Optional Release Keystore
+      # Releases müssen immer mit demselben eigenen Schlüssel signiert sein. Sonst verweigert Android
+      # das Update, und eine Neuinstallation löscht den Keystore-Tresor der App.
+      - name: Check Release Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.keystore"
-            echo "KEYSTORE_FILE=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+          missing=""
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -z "$missing" ]; then
+            echo "Alle Signing-Secrets sind gesetzt."
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "::error::Release abgebrochen, es fehlen Signing-Secrets:$missing"
+            exit 1
+          else
+            echo "::warning::Keine signierte Release-APK, es fehlen Signing-Secrets:$missing"
           fi
 
       - name: Resolve Version
@@ -55,14 +68,14 @@ jobs:
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            VERSION_NAME="1.1.${{ github.run_number }}"
+            VERSION_NAME="1.2.0-dev.${{ github.run_number }}"
           fi
           echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
           echo "VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
           echo "Building Zip2GitHub v${VERSION_NAME} (versionCode=${{ github.run_number }})"
 
       - name: Run Unit Tests
-        run: gradle testDebugUnitTest --no-daemon
+        run: ./gradlew testDebugUnitTest --no-daemon
 
       - name: Build Debug & Release APKs
         env:
@@ -70,7 +83,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          gradle assembleDebug assembleRelease --no-daemon \
+          ./gradlew assembleDebug assembleRelease --no-daemon \
             -PappVersionName="${{ env.VERSION_NAME }}" \
             -PappVersionCode="${{ env.VERSION_CODE }}"
 
@@ -82,6 +95,17 @@ jobs:
             cp app/build/outputs/apk/release/app-release.apk "dist/Zip2GitHub-v${{ env.VERSION_NAME }}-release.apk"
           fi
           ls -lh dist/
+
+      - name: Verify Release Signature
+        if: github.ref_type == 'tag'
+        run: |
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          certs="$("$apksigner" verify --print-certs dist/*-release.apk)"
+          echo "$certs"
+          if grep -q "CN=Android Debug" <<< "$certs"; then
+            echo "::error::Release-APK ist mit einem Debug-Key signiert."
+            exit 1
+          fi
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4

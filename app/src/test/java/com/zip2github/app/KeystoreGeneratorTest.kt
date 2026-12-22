@@ -77,4 +77,9 @@ class KeystoreGeneratorTest {
         assertTrue("build.gradle.kts-signing-snippet.txt" in entryNames)
         assertTrue("github-actions-signing-snippet.yml" in entryNames)
     }
+
+    @Test
+    fun gradleSnippet_neverFallsBackToDebugKey() {
+        assertTrue("getByName(\"debug\")" !in KeystoreGenerator.buildGradleSigningSnippet())
+    }
 }
