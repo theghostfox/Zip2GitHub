@@ -2,6 +2,7 @@ package com.zip2github.app
 
 import android.app.Application
 import android.net.Uri
+import android.os.Looper
 import android.view.WindowManager
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -19,6 +20,7 @@ import com.zip2github.app.upload.UploadRequest
 import com.zip2github.app.upload.UploadService
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -112,8 +114,13 @@ class AppSmokeTest {
             )
         }
         assertEquals(UploadService::class.java.name, shadowOf(app).nextStartedService?.component?.className)
-        compose.waitUntil(20_000) { !UploadManager.state.value.isUploading }
-
+        // Der Upload springt zwischen IO- und Main-Thread; Robolectric dreht den Main-Looper nicht selbst.
+        val deadline = System.currentTimeMillis() + 20_000
+        while (UploadManager.state.value.isUploading && System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertFalse(UploadManager.state.value.logs.joinToString("\n"), UploadManager.state.value.isUploading)
         assertNotNull(UploadManager.state.value.error, UploadManager.state.value.result)
         assertEquals(setOf("a.txt"), gitHub.filesOn("main").keys)
         compose.onNodeWithText("Erfolgreich auf GitHub veröffentlicht!").assertExists()

@@ -136,22 +136,28 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
         }
     }
 
-    // Ablehnen ist in Ordnung: Der Upload läuft dann ohne sichtbare Benachrichtigung.
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { }
-
-    val startUpload = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+    val beginUpload = {
         if (state.attachSigningSecrets) {
             deviceAuth("Keystore für Upload freigeben") { vm.startUpload() }
         } else {
             vm.startUpload()
+        }
+    }
+
+    // Erst nach der Antwort weitermachen, damit sich die Systemdialoge nicht überlagern. Ablehnen ist
+    // in Ordnung: Der Upload läuft dann ohne sichtbare Benachrichtigung.
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { beginUpload() }
+
+    val startUpload = {
+        val mayNotify = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (mayNotify) {
+            beginUpload()
+        } else {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
